@@ -13,10 +13,10 @@ import (
 	"sync"
 	"syscall"
 
-	"frit-new/internal/client"
-	"frit-new/internal/config"
-	"frit-new/internal/server"
-	"frit-new/internal/web"
+	"frit/internal/client"
+	"frit/internal/config"
+	"frit/internal/server"
+	"frit/internal/web"
 )
 
 const (

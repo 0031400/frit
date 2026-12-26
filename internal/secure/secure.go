@@ -1,4 +1,4 @@
-// Package secure implements frit-new's authenticated 1-RTT handshake and
+// Package secure implements frit's authenticated 1-RTT handshake and
 // per-connection AES-256-GCM AEAD stream cipher using only the Go standard library.
 //
 // Handshake (mutual PSK authentication + per-connection key derivation):

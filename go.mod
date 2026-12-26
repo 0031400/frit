@@ -1,3 +1,3 @@
-module frit-new
+module frit
 
 go 1.26

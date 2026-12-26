@@ -1,5 +1,5 @@
 // Package protocol defines the v2 plaintext frame format and control messages
-// exchanged between a frit-new server and its clients.
+// exchanged between a frit server and its clients.
 package protocol
 
 import (

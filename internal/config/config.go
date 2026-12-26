@@ -1,4 +1,4 @@
-// Package config loads, validates, and atomically persists frit-new server
+// Package config loads, validates, and atomically persists frit server
 // and client JSON configuration files.
 package config
 
@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 
-	"frit-new/internal/protocol"
+	"frit/internal/protocol"
 )
 
 // Web configures the embedded HTTP API & React UI server with JWT authentication.

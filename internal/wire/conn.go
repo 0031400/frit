@@ -1,5 +1,5 @@
 // Package wire turns a net.Conn into an authenticated, AES-256-GCM framed
-// frit-new connection with reused read/write buffers.
+// frit connection with reused read/write buffers.
 //
 //	wire frame : [4-byte big-endian ciphertext length][AEAD ciphertext]
 //	plaintext  : [1-byte frameType][payload]
@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"frit-new/internal/protocol"
-	"frit-new/internal/secure"
+	"frit/internal/protocol"
+	"frit/internal/secure"
 )
 
 const (
@@ -23,7 +23,7 @@ const (
 	maxCipherFrameLen = 1 + protocol.MaxPayloadSize + 16
 )
 
-// Conn reads and writes encrypted frit-new frames.
+// Conn reads and writes encrypted frit frames.
 // Reads must come from a single goroutine; writes may be concurrent.
 type Conn struct {
 	netConn net.Conn

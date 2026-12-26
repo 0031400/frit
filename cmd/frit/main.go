@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"frit-new/internal/app"
+	"frit/internal/app"
 )
 
 func main() {

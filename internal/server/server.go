@@ -1,4 +1,4 @@
-// Package server implements the public-side frit-new server: one control/data
+// Package server implements the public-side frit server: one control/data
 // port plus dynamically managed proxy listeners per anonymous client session.
 package server
 
@@ -17,10 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"frit-new/internal/config"
-	"frit-new/internal/protocol"
-	"frit-new/internal/relay"
-	"frit-new/internal/wire"
+	"frit/internal/config"
+	"frit/internal/protocol"
+	"frit/internal/relay"
+	"frit/internal/wire"
 )
 
 const (
@@ -82,7 +82,7 @@ type StatusSnapshot struct {
 	TunnelCount int           `json:"tunnelCount"`
 }
 
-// Server is a frit-new server instance.
+// Server is a frit server instance.
 type Server struct {
 	cfg       config.Server
 	log       *slog.Logger

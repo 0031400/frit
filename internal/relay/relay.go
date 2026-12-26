@@ -1,4 +1,4 @@
-// Package relay bridges a plaintext TCP connection with a framed frit-new
+// Package relay bridges a plaintext TCP connection with a framed frit
 // data connection, preserving TCP half-close (CloseWrite) and reporting byte counts.
 package relay
 
@@ -9,8 +9,8 @@ import (
 	"net"
 	"sync"
 
-	"frit-new/internal/protocol"
-	"frit-new/internal/wire"
+	"frit/internal/protocol"
+	"frit/internal/wire"
 )
 
 const chunkSize = 32 * 1024

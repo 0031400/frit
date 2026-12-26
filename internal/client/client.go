@@ -1,4 +1,4 @@
-// Package client implements the internal-side frit-new client with dynamic
+// Package client implements the internal-side frit client with dynamic
 // tunnel management, exponential-backoff reconnect, and live telemetry.
 package client
 
@@ -14,11 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"frit-new/internal/config"
-	"frit-new/internal/protocol"
-	"frit-new/internal/relay"
-	"frit-new/internal/secure"
-	"frit-new/internal/wire"
+	"frit/internal/config"
+	"frit/internal/protocol"
+	"frit/internal/relay"
+	"frit/internal/secure"
+	"frit/internal/wire"
 )
 
 const (
@@ -140,7 +140,7 @@ func (a *activeControl) markClosed() {
 	a.mu.Unlock()
 }
 
-// Client is a frit-new client instance.
+// Client is a frit client instance.
 type Client struct {
 	cfg config.Client
 	log *slog.Logger

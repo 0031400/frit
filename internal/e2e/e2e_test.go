@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"frit-new/internal/client"
-	"frit-new/internal/config"
-	"frit-new/internal/protocol"
-	"frit-new/internal/server"
-	"frit-new/internal/web"
+	"frit/internal/client"
+	"frit/internal/config"
+	"frit/internal/protocol"
+	"frit/internal/server"
+	"frit/internal/web"
 )
 
 func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {

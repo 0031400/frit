@@ -1,5 +1,5 @@
 // Package web serves the JWT-authenticated REST API, SSE stream, and embedded
-// React Vite UI for both frit-new server and client instances.
+// React Vite UI for both frit server and client instances.
 package web
 
 import (
@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"frit-new/internal/client"
-	"frit-new/internal/config"
-	"frit-new/internal/server"
+	"frit/internal/client"
+	"frit/internal/config"
+	"frit/internal/server"
 )
 
 // Server wraps an http.Server serving either server-mode or client-mode APIs + SPA.
@@ -33,7 +33,7 @@ type Server struct {
 	cli *client.Client
 }
 
-// NewForServer creates a Web UI & API server attached to a frit-new Server.
+// NewForServer creates a Web UI & API server attached to a frit Server.
 func NewForServer(cfg config.Web, srv *server.Server, logger *slog.Logger) *Server {
 	return &Server{
 		cfg:    cfg,
@@ -44,7 +44,7 @@ func NewForServer(cfg config.Web, srv *server.Server, logger *slog.Logger) *Serv
 	}
 }
 
-// NewForClient creates a Web UI & API server attached to a frit-new Client.
+// NewForClient creates a Web UI & API server attached to a frit Client.
 func NewForClient(cfg config.Web, cli *client.Client, logger *slog.Logger) *Server {
 	return &Server{
 		cfg:    cfg,

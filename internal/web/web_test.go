@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"frit-new/internal/config"
+	"frit/internal/config"
 )
 
 type syncBuffer struct {
