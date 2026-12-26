@@ -88,8 +88,8 @@ External Peer                 Server                      Client                
 ```bash
 # 1. 构建前端（产物自动输出到 internal/web/dist）
 cd web
-npm install
-npm run build
+yarn install
+yarn build
 
 # 2. 构建单文件 Go 二进制（前端静态资源自动通过 go:embed 内嵌）
 cd ..
