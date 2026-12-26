@@ -1,0 +1,148 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web-and-test:
+    name: Build Web & Test Go
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build React Frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload Embedded Web Dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: internal/web/dist
+          retention-days: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+  build-binary:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: web-and-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            ext: ".exe"
+            archive: zip
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Embedded Web Dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: internal/web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build & Package
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          PKG_DIR="dist/frit-${GOOS}-${GOARCH}"
+          mkdir -p "${PKG_DIR}"
+          go build -trimpath -ldflags="-s -w" -o "${PKG_DIR}/frit${{ matrix.ext }}" ./cmd/frit
+          cp README.md example.server.json example.client.json "${PKG_DIR}/"
+
+          mkdir -p release
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && zip -r "../release/frit-${GOOS}-${GOARCH}.zip" "frit-${GOOS}-${GOARCH}")
+          else
+            tar -C dist -czf "release/frit-${GOOS}-${GOARCH}.tar.gz" "frit-${GOOS}-${GOARCH}"
+          fi
+
+      - name: Upload Binary Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: frit-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: release/*
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build-binary
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download All Archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frit-*
+          path: release
+          merge-multiple: true
+
+      - name: Generate Checksums
+        working-directory: release
+        run: sha256sum frit-* > checksums.txt
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
