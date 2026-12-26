@@ -128,3 +128,18 @@ func TestLoadServerPreservesExplicitJWTSecret(t *testing.T) {
 		t.Fatalf("expected preserved jwtSecret, got %q", cfg.Web.JWTSecret)
 	}
 }
+
+func TestValidateWebRandomPort(t *testing.T) {
+	if err := validateWeb(&Web{Listen: "127.0.0.1:0", Username: "admin", Password: "pw"}); err != nil {
+		t.Fatalf("expected 127.0.0.1:0 to be valid, got %v", err)
+	}
+	if err := validateWeb(&Web{Listen: ":0", Username: "admin", Password: "pw"}); err != nil {
+		t.Fatalf("expected :0 to be valid, got %v", err)
+	}
+	if err := validateWeb(&Web{Listen: "127.0.0.1:-1", Username: "admin", Password: "pw"}); err == nil {
+		t.Fatal("expected negative port to fail")
+	}
+	if err := validateWeb(&Web{Listen: "127.0.0.1:65536", Username: "admin", Password: "pw"}); err == nil {
+		t.Fatal("expected port > 65535 to fail")
+	}
+}

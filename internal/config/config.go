@@ -273,7 +273,7 @@ func validateWeb(w *Web) error {
 	}
 	_ = host
 	port, err := strconv.Atoi(portStr)
-	if err != nil || !ValidPort(port) {
+	if err != nil || port < 0 || port > 65535 {
 		return fmt.Errorf("web.listen %q has invalid port", w.Listen)
 	}
 	if strings.TrimSpace(w.Username) == "" || w.Password == "" {

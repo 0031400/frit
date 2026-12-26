@@ -1,9 +1,52 @@
 package web
 
 import (
+	"bytes"
+	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
+
+	"frit-new/internal/config"
 )
+
+func TestWebRandomPortLogsActualAddr(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	srv := NewForServer(config.Web{
+		Listen:    "127.0.0.1:0",
+		Username:  "admin",
+		Password:  "pass",
+		JWTSecret: "test-secret",
+	}, nil, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Run(ctx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), "web ui listening") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	logged := buf.String()
+	if !strings.Contains(logged, "addr=http://127.0.0.1:") {
+		t.Fatalf("expected actual bound address in log, got: %s", logged)
+	}
+	if strings.Contains(logged, "addr=http://127.0.0.1:0") {
+		t.Fatalf("expected resolved non-zero port in log, got: %s", logged)
+	}
+}
 
 func TestJWTSignVerify(t *testing.T) {
 	signer := newJWTSigner("test-secret")

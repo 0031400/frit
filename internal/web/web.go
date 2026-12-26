@@ -95,7 +95,7 @@ func (w *Server) Run(ctx context.Context) error {
 			return ctx
 		},
 	}
-	w.log.Info("web ui listening", "addr", "http://"+w.cfg.Listen, "mode", w.mode)
+	w.log.Info("web ui listening", "addr", "http://"+ln.Addr().String(), "mode", w.mode)
 
 	errCh := make(chan error, 1)
 	go func() {
