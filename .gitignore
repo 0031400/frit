@@ -23,3 +23,10 @@
 .openidea/
 .DS_Store
 Thumbs.db
+# Android 构建产物与本地配置
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.apk
+*.aab

@@ -176,3 +176,12 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/frit ./cmd/frit
 go vet ./...
 go test ./...
 ```
+
+## Android 客户端（Kotlin + Jetpack Compose）
+
+位于 `android/` 目录（包名 `top.withme.frit`），纯 Kotlin 实现 `frit` 加密协议与前台服务，直接通过原生 Compose UI 管理服务端地址、PSK 与动态转发规则（不启动 Web 服务）：
+
+```bash
+cd android
+./gradlew testDebugUnitTest assembleDebug
+```
