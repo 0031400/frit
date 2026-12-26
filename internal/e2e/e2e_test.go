@@ -1,0 +1,299 @@
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"frit-new/internal/client"
+	"frit-new/internal/config"
+	"frit-new/internal/protocol"
+	"frit-new/internal/server"
+	"frit-new/internal/web"
+)
+
+func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {
+	echoPort := startHalfCloseEcho(t)
+	serverPort := freePort(t)
+	initialRemotePort := freePort(t)
+	dynamicRemotePort := freePort(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := server.New(config.Server{
+		Listen: "tcp://127.0.0.1:" + strconv.Itoa(serverPort),
+		PSK:    "e2e-shared-secret",
+		Host:   "127.0.0.1",
+		Port:   serverPort,
+	}, quietLogger())
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- srv.Run(ctx) }()
+
+	waitForDial(t, serverPort)
+
+	cfgPath := filepath.Join(t.TempDir(), "client.json")
+	cli := client.New(config.Client{
+		Path:       cfgPath,
+		Server:     "tcp://127.0.0.1:" + strconv.Itoa(serverPort),
+		PSK:        "e2e-shared-secret",
+		ServerHost: "127.0.0.1",
+		ServerPort: serverPort,
+		Tunnels: []protocol.TunnelSpec{{
+			ID:         "tun_init01",
+			LocalIP:    "127.0.0.1",
+			LocalPort:  echoPort,
+			RemoteIP:   "127.0.0.1",
+			RemotePort: initialRemotePort,
+			Enabled:    true,
+		}},
+	}, quietLogger())
+	clientErr := make(chan error, 1)
+	go func() { clientErr <- cli.Run(ctx) }()
+
+	// 1. Wait for initial tunnel and verify large payload (>100KB) + TCP half-close.
+	bigPayload := make([]byte, 128*1024+777)
+	_, _ = rand.Read(bigPayload)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := tryHalfCloseEcho(initialRemotePort, bigPayload)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("initial tunnel never came up: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// 2. Test Client Web API with JWT auth: login, dynamic add, verify traffic, toggle, delete.
+	cliWeb := httptest.NewServer(web.NewForClient(config.Web{
+		Listen:   "127.0.0.1:0",
+		Username: "admin",
+		Password: "secret",
+	}, cli, quietLogger()).Handler())
+	defer cliWeb.Close()
+
+	// Unauthenticated request must return 401.
+	resp, err := http.Get(cliWeb.URL + "/api/client/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	}
+
+	cliToken := loginJWT(t, cliWeb.URL, "admin", "secret")
+
+	// Dynamically add a new tunnel via POST /api/client/tunnels.
+	addBody := map[string]any{
+		"localIP":    "127.0.0.1",
+		"localPort":  echoPort,
+		"remoteIP":   "127.0.0.1",
+		"remotePort": dynamicRemotePort,
+	}
+	var created client.TunnelView
+	doAuthJSON(t, http.MethodPost, cliWeb.URL+"/api/client/tunnels", cliToken, addBody, http.StatusCreated, &created)
+	if created.Status != "listening" {
+		t.Fatalf("expected dynamic tunnel listening, got %+v", created)
+	}
+
+	// Verify the dynamically added tunnel forwards traffic immediately.
+	if err := tryHalfCloseEcho(dynamicRemotePort, []byte("dynamic tunnel works")); err != nil {
+		t.Fatalf("dynamic tunnel echo failed: %v", err)
+	}
+
+	// Verify config persistence saved both tunnels to disk.
+	loaded, err := config.LoadClient(cfgPath)
+	if err != nil {
+		t.Fatalf("reload persisted client config: %v", err)
+	}
+	if len(loaded.Tunnels) != 2 {
+		t.Fatalf("expected 2 persisted tunnels, got %d", len(loaded.Tunnels))
+	}
+
+	// 3. Test Server Web API with JWT auth: inspect sessions & tunnels.
+	srvWeb := httptest.NewServer(web.NewForServer(config.Web{
+		Listen:   "127.0.0.1:0",
+		Username: "root",
+		Password: "srv-password",
+	}, srv, quietLogger()).Handler())
+	defer srvWeb.Close()
+
+	srvToken := loginJWT(t, srvWeb.URL, "root", "srv-password")
+	var srvStatus server.StatusSnapshot
+	doAuthJSON(t, http.MethodGet, srvWeb.URL+"/api/server/status", srvToken, nil, http.StatusOK, &srvStatus)
+	if len(srvStatus.Sessions) != 1 || srvStatus.TunnelCount != 2 {
+		t.Fatalf("unexpected server status: sessions=%d tunnels=%d", len(srvStatus.Sessions), srvStatus.TunnelCount)
+	}
+
+	// 4. Delete the dynamic tunnel via Client Web API and verify the remote port closes.
+	doAuthJSON(t, http.MethodDelete, cliWeb.URL+"/api/client/tunnels/"+created.ID, cliToken, nil, http.StatusOK, nil)
+	if err := tryHalfCloseEcho(dynamicRemotePort, []byte("should fail")); err == nil {
+		t.Fatal("expected deleted tunnel port to be closed")
+	}
+
+	cancel()
+	select {
+	case err := <-serverErr:
+		if err != nil {
+			t.Fatalf("server Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not stop")
+	}
+	select {
+	case err := <-clientErr:
+		if err != nil {
+			t.Fatalf("client Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("client did not stop")
+	}
+}
+
+func loginJWT(t *testing.T, baseURL, user, pass string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+	resp, err := http.Post(baseURL+"/api/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %d", resp.StatusCode)
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Token
+}
+
+func doAuthJSON(t *testing.T, method, url, token string, reqBody any, wantStatus int, out any) {
+	t.Helper()
+	var bodyReader io.Reader
+	if reqBody != nil {
+		b, _ := json.Marshal(reqBody)
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, bodyReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != wantStatus {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("%s %s: status=%d want=%d body=%s", method, url, resp.StatusCode, wantStatus, string(raw))
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// tryHalfCloseEcho writes payload, half-closes the write side (FIN), and reads
+// until EOF — exercising TCP half-close propagation end-to-end.
+func tryHalfCloseEcho(port int, payload []byte) error {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write(payload); err != nil {
+		return err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, payload) {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+// startHalfCloseEcho reads all bytes until client EOF, then echoes them back.
+// This ONLY succeeds if the tunnel properly preserves TCP half-close!
+func startHalfCloseEcho(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				data, err := io.ReadAll(conn)
+				if err != nil {
+					return
+				}
+				_, _ = conn.Write(data)
+			}()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func waitForDial(t *testing.T, port int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server port %d not reachable: %v", port, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func quietLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}

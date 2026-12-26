@@ -1,0 +1,24 @@
+# 编译产物
+/frit
+/frit.exe
+/bin/
+*.exe
+
+# 本地配置与密钥
+/server.json
+/client.json
+*.local.json
+.env
+.env.*
+
+# 前端依赖与构建缓存
+/web/node_modules/
+/web/dist/
+/web/*.tsbuildinfo
+/internal/web/dist/assets/
+
+# IDE 与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

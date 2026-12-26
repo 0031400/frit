@@ -1,0 +1,20 @@
+{
+  "server": "tcp://127.0.0.1:40000",
+  "psk": "change-this-shared-secret",
+  "debug": false,
+  "web": {
+    "listen": "127.0.0.1:40002",
+    "username": "admin",
+    "password": "change-this-password"
+  },
+  "tunnels": [
+    {
+      "id": "tun_8ad48314",
+      "localIP": "127.0.0.1",
+      "localPort": 8000,
+      "remoteIP": "0.0.0.0",
+      "remotePort": 8080,
+      "enabled": true
+    }
+  ]
+}
