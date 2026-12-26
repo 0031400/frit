@@ -8,12 +8,15 @@ android {
     namespace = "top.withme.frit"
     compileSdk = 35
 
+    val appVersionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+    val appVersionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 1
+
     defaultConfig {
         applicationId = "top.withme.frit"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

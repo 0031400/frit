@@ -25,16 +25,25 @@ const (
 	ExitUsage = 2
 )
 
+// Build metadata injected at link time via -ldflags "-X frit/internal/app.Version=...".
+var (
+	Version = "dev"
+	Commit  = ""
+	Date    = ""
+)
+
 const usageText = `frit - TCP tunnel with AES-256-GCM encryption and JWT Web UI
 
 Usage:
   frit server -c <config.json>
   frit client -c <config.json>
+  frit version
   frit help
 
 Commands:
   server    Run the tunnel server
   client    Run the tunnel client
+  version   Print version information
   help      Show this help message
 
 Flags:
@@ -52,6 +61,15 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch mode {
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usageText)
+		return ExitOK
+	case "version", "-v", "--version":
+		if Commit != "" && Date != "" {
+			fmt.Fprintf(stdout, "frit %s (%s, %s)\n", Version, Commit, Date)
+		} else if Commit != "" {
+			fmt.Fprintf(stdout, "frit %s (%s)\n", Version, Commit)
+		} else {
+			fmt.Fprintf(stdout, "frit %s\n", Version)
+		}
 		return ExitOK
 	case "server", "client":
 	default:

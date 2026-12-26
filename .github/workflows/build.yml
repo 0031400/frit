@@ -100,16 +100,27 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
-          PKG_DIR="dist/frit-${GOOS}-${GOARCH}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+          fi
+          COMMIT="${GITHUB_SHA:0:7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          PKG_NAME="frit-${VERSION}-${GOOS}-${GOARCH}"
+          PKG_DIR="dist/${PKG_NAME}"
           mkdir -p "${PKG_DIR}"
-          go build -trimpath -ldflags="-s -w" -o "${PKG_DIR}/frit${{ matrix.ext }}" ./cmd/frit
+          go build -trimpath \
+            -ldflags="-s -w -X frit/internal/app.Version=${VERSION} -X frit/internal/app.Commit=${COMMIT} -X frit/internal/app.Date=${BUILD_DATE}" \
+            -o "${PKG_DIR}/frit${{ matrix.ext }}" ./cmd/frit
           cp README.md example.server.json example.client.json "${PKG_DIR}/"
 
           mkdir -p release
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            (cd dist && zip -r "../release/frit-${GOOS}-${GOARCH}.zip" "frit-${GOOS}-${GOARCH}")
+            (cd dist && zip -r "../release/${PKG_NAME}.zip" "${PKG_NAME}")
           else
-            tar -C dist -czf "release/frit-${GOOS}-${GOARCH}.tar.gz" "frit-${GOOS}-${GOARCH}"
+            tar -C dist -czf "release/${PKG_NAME}.tar.gz" "${PKG_NAME}"
           fi
 
       - name: Upload Binary Archive
@@ -145,6 +156,20 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+          fi
+          APP_VERSION_NAME="${VERSION#v}"
+          if [[ "${APP_VERSION_NAME}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            APP_VERSION_CODE=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+          else
+            APP_VERSION_CODE="${GITHUB_RUN_NUMBER:-1}"
+          fi
+          export APP_VERSION_NAME APP_VERSION_CODE
+          echo "Android versionName=${APP_VERSION_NAME} versionCode=${APP_VERSION_CODE}"
+
           KEYSTORE_PATH="${{ runner.temp }}/release.jks"
           trap 'rm -f "${KEYSTORE_PATH}"' EXIT
           if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
@@ -154,18 +179,18 @@ jobs:
 
           gradle testDebugUnitTest assembleDebug assembleRelease
           mkdir -p ../release
-          cp app/build/outputs/apk/debug/app-debug.apk ../release/frit-android-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "../release/frit-${VERSION}-android-debug.apk"
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
-            cp app/build/outputs/apk/release/app-release.apk ../release/frit-android-release.apk
+            cp app/build/outputs/apk/release/app-release.apk "../release/frit-${VERSION}-android-release.apk"
           else
-            cp app/build/outputs/apk/release/app-release-unsigned.apk ../release/frit-android-release-unsigned.apk
+            cp app/build/outputs/apk/release/app-release-unsigned.apk "../release/frit-${VERSION}-android-release-unsigned.apk"
           fi
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: frit-android
-          path: release/frit-android-*.apk
+          path: release/frit-*.apk
           retention-days: 14
 
   release:
