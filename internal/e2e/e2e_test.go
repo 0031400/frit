@@ -163,6 +163,65 @@ func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {
 	}
 }
 
+func TestClientFastShutdownWhenUnreachableAndSSEOpen(t *testing.T) {
+	closedPort := freePort(t)
+	webPort := freePort(t)
+	webAddr := "127.0.0.1:" + strconv.Itoa(webPort)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cli := client.New(config.Client{
+		Server:     "tcp://127.0.0.1:" + strconv.Itoa(closedPort),
+		PSK:        "test-psk",
+		ServerHost: "127.0.0.1",
+		ServerPort: closedPort,
+	}, quietLogger())
+	webSrv := web.NewForClient(config.Web{
+		Listen:   webAddr,
+		Username: "admin",
+		Password: "secret",
+	}, cli, quietLogger())
+
+	cliDone := make(chan error, 1)
+	webDone := make(chan error, 1)
+	go func() { cliDone <- cli.Run(ctx) }()
+	go func() { webDone <- webSrv.Run(ctx) }()
+
+	waitForDial(t, webPort)
+
+	// Open a long-lived SSE stream just like an active browser tab.
+	token := loginJWT(t, "http://"+webAddr, "admin", "secret")
+	sseResp, err := http.Get("http://" + webAddr + "/api/events?token=" + token)
+	if err != nil {
+		t.Fatalf("open sse: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-cliDone:
+		if err != nil {
+			t.Fatalf("client Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client did not stop promptly after cancel")
+	}
+	select {
+	case err := <-webDone:
+		if err != nil {
+			t.Fatalf("web Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("web server did not stop promptly with active SSE")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("shutdown took too long: %v", elapsed)
+	}
+}
+
 func loginJWT(t *testing.T, baseURL, user, pass string) string {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"username": user, "password": pass})

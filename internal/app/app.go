@@ -177,6 +177,10 @@ func runWithWeb(ctx context.Context, mainRun func(context.Context) error, webSrv
 func Main(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	return Run(ctx, args, os.Stdout, os.Stderr)
 }
 
