@@ -3,12 +3,13 @@ import {
   Activity,
   ArrowRight,
   LogOut,
+  Moon,
   Network,
   Pencil,
   Plus,
   Power,
   Server as ServerIcon,
-  ShieldCheck,
+  Sun,
   Trash2,
   Unplug,
   Wifi,
@@ -27,7 +28,25 @@ import {
   TunnelView,
 } from './api';
 
+type Theme = 'light' | 'dark';
+
+function useTheme(): [Theme, () => void] {
+  const [theme, setTheme] = useState<Theme>(() => {
+    const saved = localStorage.getItem('frit_theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('frit_theme', theme);
+  }, [theme]);
+
+  return [theme, () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))];
+}
+
 export default function App() {
+  const [theme, toggleTheme] = useTheme();
   const [mode, setMode] = useState<AppMode | null>(null);
   const [username, setUsername] = useState<string>('');
   const [authed, setAuthed] = useState(false);
@@ -82,7 +101,7 @@ export default function App() {
   if (!mode) {
     return (
       <div className="login-wrap">
-        <div style={{ color: 'var(--muted)' }}>加载中...</div>
+        <div style={{ color: 'var(--text-muted)', fontSize: 14 }}>加载中...</div>
       </div>
     );
   }
@@ -91,6 +110,8 @@ export default function App() {
     return (
       <LoginView
         mode={mode}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onSuccess={(user) => {
           setUsername(user);
           setAuthed(true);
@@ -100,13 +121,23 @@ export default function App() {
   }
 
   return mode === 'client' ? (
-    <ClientDashboard username={username} onLogout={handleLogout} />
+    <ClientDashboard username={username} theme={theme} onToggleTheme={toggleTheme} onLogout={handleLogout} />
   ) : (
-    <ServerDashboard username={username} onLogout={handleLogout} />
+    <ServerDashboard username={username} theme={theme} onToggleTheme={toggleTheme} onLogout={handleLogout} />
   );
 }
 
-function LoginView({ mode, onSuccess }: { mode: AppMode; onSuccess: (user: string) => void }) {
+function LoginView({
+  mode,
+  theme,
+  onToggleTheme,
+  onSuccess,
+}: {
+  mode: AppMode;
+  theme: Theme;
+  onToggleTheme: () => void;
+  onSuccess: (user: string) => void;
+}) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -133,12 +164,17 @@ function LoginView({ mode, onSuccess }: { mode: AppMode; onSuccess: (user: strin
         <div className="login-header">
           <div className="brand">
             <div className="brand-icon">
-              <Network size={18} />
+              <Network size={16} />
             </div>
             <span>frit</span>
+            <span className="mode-pill">{mode === 'server' ? 'Server' : 'Client'}</span>
           </div>
-          <span className="mode-pill">{mode === 'server' ? 'Server' : 'Client'}</span>
+          <button type="button" className="btn btn-icon" onClick={onToggleTheme} title="切换明暗主题">
+            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+          </button>
         </div>
+
+        <p className="login-subtitle">登录以管理{mode === 'server' ? '服务端会话与端口' : '本机动态转发规则'}</p>
 
         {error && <div className="alert-err">{error}</div>}
 
@@ -165,9 +201,8 @@ function LoginView({ mode, onSuccess }: { mode: AppMode; onSuccess: (user: strin
           />
         </div>
 
-        <button className="btn btn-primary" style={{ width: '100%', marginTop: 8 }} disabled={loading}>
-          <ShieldCheck size={16} />
-          {loading ? '登录中...' : '登录控制台'}
+        <button className="btn btn-primary" style={{ width: '100%', padding: '10px 16px', marginTop: 6 }} disabled={loading}>
+          {loading ? '登录中...' : '继续'}
         </button>
       </form>
     </div>
@@ -207,16 +242,23 @@ function useLiveStatus<T>(
         // ignore malformed event
       }
     });
-    es.onerror = () => {
-      // Browser EventSource automatically reconnects.
-    };
     return () => es.close();
   }, []);
 
   return [data, error, refresh];
 }
 
-function ClientDashboard({ username, onLogout }: { username: string; onLogout: () => void }) {
+function ClientDashboard({
+  username,
+  theme,
+  onToggleTheme,
+  onLogout,
+}: {
+  username: string;
+  theme: Theme;
+  onToggleTheme: () => void;
+  onLogout: () => void;
+}) {
   const [status, err, refresh] = useLiveStatus<ClientStatus>(() => api.clientStatus(), onLogout);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<TunnelView | null>(null);
@@ -283,140 +325,150 @@ function ClientDashboard({ username, onLogout }: { username: string; onLogout: (
   const listeningCount = status?.tunnels.filter((t) => t.status === 'listening').length ?? 0;
 
   return (
-    <div className="app-shell">
-      <div className="topbar">
-        <div className="topbar-left">
-          <div className="brand">
-            <div className="brand-icon"><Network size={18} /></div>
-            <span>frit</span>
+    <>
+      <header className="topbar-wrap">
+        <div className="topbar">
+          <div className="topbar-left">
+            <div className="brand">
+              <div className="brand-icon"><Network size={16} /></div>
+              <span>frit</span>
+            </div>
+            <span className="mode-pill">Client</span>
+            {stateBadge(status?.state)}
+            {status?.sessionId && (
+              <span className="mono" style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                {status.sessionId}
+              </span>
+            )}
           </div>
-          <span className="mode-pill">Client</span>
-          {stateBadge(status?.state)}
-          {status?.sessionId && <span className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>{status.sessionId}</span>}
-        </div>
-        <div className="topbar-right">
-          <span style={{ fontSize: 13, color: 'var(--muted)' }}>{username}</span>
-          <button className="btn btn-ghost btn-sm" onClick={onLogout}>
-            <LogOut size={14} /> 退出
-          </button>
-        </div>
-      </div>
-
-      {(err || actionErr || status?.lastError) && (
-        <div className="alert-err">{actionErr || err || status?.lastError}</div>
-      )}
-
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label"><Wifi size={14} /> 服务端</div>
-          <div className="kpi-value mono" style={{ fontSize: 15 }}>{status?.serverAddr || '-'}</div>
-          <div className="kpi-sub">
-            {status?.connectedAt ? `已在线 ${formatDuration(status.connectedAt)}` : '未建立会话'}
+          <div className="topbar-right">
+            <span style={{ fontSize: 13, color: 'var(--text-muted)', marginRight: 4 }}>{username}</span>
+            <button className="btn btn-icon" onClick={onToggleTheme} title="切换明暗主题">
+              {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={onLogout}>
+              <LogOut size={14} /> 退出
+            </button>
           </div>
         </div>
-        <div className="kpi-card">
-          <div className="kpi-label"><ServerIcon size={14} /> 转发规则</div>
-          <div className="kpi-value">{listeningCount} / {status?.tunnels.length ?? 0}</div>
-          <div className="kpi-sub">监听中 / 总规则数</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label"><Activity size={14} /> 活跃连接</div>
-          <div className="kpi-value">{status?.activeConns ?? 0}</div>
-          <div className="kpi-sub">当前正在转发的 TCP 连接</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">累计流量</div>
-          <div className="kpi-value" style={{ fontSize: 16 }}>
-            ↑ {formatBytes(status?.txBytes ?? 0)} / ↓ {formatBytes(status?.rxBytes ?? 0)}
-          </div>
-          <div className="kpi-sub">本地发出 / 远端进入</div>
-        </div>
-      </div>
+      </header>
 
-      <div className="panel">
-        <div className="panel-head">
-          <div className="panel-title">动态转发规则</div>
-          <button
-            className="btn btn-primary btn-sm"
-            onClick={() => {
-              setEditing(null);
-              setModalOpen(true);
-            }}
-          >
-            <Plus size={15} /> 添加转发
-          </button>
-        </div>
-
-        {!status || status.tunnels.length === 0 ? (
-          <div className="empty-state">暂无转发规则，点击右上角「添加转发」即时生效。</div>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>映射方向（本地 → 远端）</th>
-                  <th>状态</th>
-                  <th>活跃连接</th>
-                  <th>流量 (↑ / ↓)</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {status.tunnels.map((t) => (
-                  <tr key={t.id}>
-                    <td className="mono" style={{ color: 'var(--muted)', fontSize: 12.5 }}>{t.id}</td>
-                    <td className="mono">
-                      <span>{t.localIP}:{t.localPort}</span>
-                      <span className="arrow-chip"><ArrowRight size={13} style={{ verticalAlign: -2 }} /></span>
-                      <span style={{ color: '#93b4ff' }}>{t.remoteIP}:{t.remotePort}</span>
-                    </td>
-                    <td>
-                      {tunnelBadge(t)}
-                      {t.error && <div className="err-hint">{t.error}</div>}
-                    </td>
-                    <td>{t.activeConns}</td>
-                    <td className="mono" style={{ fontSize: 12.5 }}>
-                      ↑ {formatBytes(t.txBytes)} / ↓ {formatBytes(t.rxBytes)}
-                    </td>
-                    <td>
-                      <div className="actions">
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          disabled={busyId === t.id}
-                          onClick={() => handleToggle(t)}
-                          title={t.enabled ? '停用' : '启用'}
-                        >
-                          <Power size={13} /> {t.enabled ? '停用' : '启用'}
-                        </button>
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          disabled={busyId === t.id}
-                          onClick={() => {
-                            setEditing(t);
-                            setModalOpen(true);
-                          }}
-                          title="编辑"
-                        >
-                          <Pencil size={13} />
-                        </button>
-                        <button
-                          className="btn btn-danger btn-sm"
-                          disabled={busyId === t.id}
-                          onClick={() => handleDelete(t)}
-                          title="删除"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+      <main className="app-shell">
+        {(err || actionErr || status?.lastError) && (
+          <div className="alert-err">{actionErr || err || status?.lastError}</div>
         )}
-      </div>
+
+        <div className="kpi-grid">
+          <div className="kpi-card">
+            <div className="kpi-label"><Wifi size={14} /> 服务端</div>
+            <div className="kpi-value mono" style={{ fontSize: 15 }}>{status?.serverAddr || '-'}</div>
+            <div className="kpi-sub">
+              {status?.connectedAt ? `已在线 ${formatDuration(status.connectedAt)}` : '未建立会话'}
+            </div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label"><ServerIcon size={14} /> 转发规则</div>
+            <div className="kpi-value">{listeningCount} / {status?.tunnels.length ?? 0}</div>
+            <div className="kpi-sub">监听中 / 总规则数</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label"><Activity size={14} /> 活跃连接</div>
+            <div className="kpi-value">{status?.activeConns ?? 0}</div>
+            <div className="kpi-sub">当前正在转发的 TCP 连接</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">累计流量</div>
+            <div className="kpi-value" style={{ fontSize: 16 }}>
+              ↑ {formatBytes(status?.txBytes ?? 0)} / ↓ {formatBytes(status?.rxBytes ?? 0)}
+            </div>
+            <div className="kpi-sub">本地发出 / 远端进入</div>
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <div className="panel-title">动态转发规则</div>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                setEditing(null);
+                setModalOpen(true);
+              }}
+            >
+              <Plus size={15} /> 添加转发
+            </button>
+          </div>
+
+          {!status || status.tunnels.length === 0 ? (
+            <div className="empty-state">暂无转发规则，点击右上角「添加转发」即时生效。</div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>映射方向（本地 → 远端）</th>
+                    <th>状态</th>
+                    <th>活跃连接</th>
+                    <th>流量 (↑ / ↓)</th>
+                    <th style={{ textAlign: 'right' }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {status.tunnels.map((t) => (
+                    <tr key={t.id}>
+                      <td className="mono" style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{t.id}</td>
+                      <td className="mono">
+                        <span>{t.localIP}:{t.localPort}</span>
+                        <span className="arrow-chip"><ArrowRight size={13} style={{ verticalAlign: -2 }} /></span>
+                        <span className="remote-addr">{t.remoteIP}:{t.remotePort}</span>
+                      </td>
+                      <td>
+                        {tunnelBadge(t)}
+                        {t.error && <div className="err-hint">{t.error}</div>}
+                      </td>
+                      <td>{t.activeConns}</td>
+                      <td className="mono" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        ↑ {formatBytes(t.txBytes)} / ↓ {formatBytes(t.rxBytes)}
+                      </td>
+                      <td>
+                        <div className="actions" style={{ justifyContent: 'flex-end' }}>
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            disabled={busyId === t.id}
+                            onClick={() => handleToggle(t)}
+                          >
+                            <Power size={13} /> {t.enabled ? '停用' : '启用'}
+                          </button>
+                          <button
+                            className="btn btn-icon"
+                            disabled={busyId === t.id}
+                            onClick={() => {
+                              setEditing(t);
+                              setModalOpen(true);
+                            }}
+                            title="编辑"
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            className="btn btn-icon btn-danger"
+                            disabled={busyId === t.id}
+                            onClick={() => handleDelete(t)}
+                            title="删除"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </main>
 
       {modalOpen && (
         <TunnelModal
@@ -429,7 +481,7 @@ function ClientDashboard({ username, onLogout }: { username: string; onLogout: (
           onUnauthorized={onLogout}
         />
       )}
-    </div>
+    </>
   );
 }
 
@@ -549,7 +601,17 @@ function TunnelModal({
   );
 }
 
-function ServerDashboard({ username, onLogout }: { username: string; onLogout: () => void }) {
+function ServerDashboard({
+  username,
+  theme,
+  onToggleTheme,
+  onLogout,
+}: {
+  username: string;
+  theme: Theme;
+  onToggleTheme: () => void;
+  onLogout: () => void;
+}) {
   const [status, err, refresh] = useLiveStatus<ServerStatus>(() => api.serverStatus(), onLogout);
   const [busyId, setBusyId] = useState('');
   const [actionErr, setActionErr] = useState('');
@@ -570,119 +632,126 @@ function ServerDashboard({ username, onLogout }: { username: string; onLogout: (
   };
 
   return (
-    <div className="app-shell">
-      <div className="topbar">
-        <div className="topbar-left">
-          <div className="brand">
-            <div className="brand-icon"><ServerIcon size={18} /></div>
-            <span>frit</span>
-          </div>
-          <span className="mode-pill">Server</span>
-          <span className="badge badge-green"><span className="badge-dot" />运行中</span>
-          {status?.startedAt && (
-            <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-              已运行 {formatDuration(status.startedAt)}
-            </span>
-          )}
-        </div>
-        <div className="topbar-right">
-          <span style={{ fontSize: 13, color: 'var(--muted)' }}>{username}</span>
-          <button className="btn btn-ghost btn-sm" onClick={onLogout}>
-            <LogOut size={14} /> 退出
-          </button>
-        </div>
-      </div>
-
-      {(err || actionErr) && <div className="alert-err">{actionErr || err}</div>}
-
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label"><ServerIcon size={14} /> 主监听地址</div>
-          <div className="kpi-value mono" style={{ fontSize: 15 }}>{status?.listenAddr || '-'}</div>
-          <div className="kpi-sub">控制与数据复用端口</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label"><Wifi size={14} /> 在线客户端</div>
-          <div className="kpi-value">{status?.sessions.length ?? 0}</div>
-          <div className="kpi-sub">活跃转发端口：{status?.tunnelCount ?? 0}</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label"><Activity size={14} /> 活跃连接</div>
-          <div className="kpi-value">{status?.activeConns ?? 0}</div>
-          <div className="kpi-sub">全部转发实时连接数</div>
-        </div>
-        <div className="kpi-card">
-          <div className="kpi-label">累计流量</div>
-          <div className="kpi-value" style={{ fontSize: 16 }}>
-            ↑ {formatBytes(status?.txBytes ?? 0)} / ↓ {formatBytes(status?.rxBytes ?? 0)}
-          </div>
-          <div className="kpi-sub">回传外部 / 外部进入</div>
-        </div>
-      </div>
-
-      {!status || status.sessions.length === 0 ? (
-        <div className="panel">
-          <div className="empty-state">当前没有在线客户端连接。</div>
-        </div>
-      ) : (
-        status.sessions.map((sess) => (
-          <div className="panel" key={sess.id}>
-            <div className="panel-head">
-              <div>
-                <div className="panel-title mono">
-                  <span className="badge badge-green"><span className="badge-dot" />在线</span>
-                  {sess.id}
-                </div>
-                <div className="session-meta" style={{ marginTop: 6 }}>
-                  <span>来源: <span className="mono">{sess.remoteAddr}</span></span>
-                  <span>在线: {formatDuration(sess.connectedAt)}</span>
-                  <span>RTT: {sess.rttMs > 0 ? `${sess.rttMs} ms` : '-'}</span>
-                  <span>活跃连接: {sess.activeConns}</span>
-                  <span>流量: ↑ {formatBytes(sess.txBytes)} / ↓ {formatBytes(sess.rxBytes)}</span>
-                </div>
-              </div>
-              <button
-                className="btn btn-danger btn-sm"
-                disabled={busyId === sess.id}
-                onClick={() => handleKick(sess.id)}
-              >
-                <Unplug size={14} /> 断开会话
-              </button>
+    <>
+      <header className="topbar-wrap">
+        <div className="topbar">
+          <div className="topbar-left">
+            <div className="brand">
+              <div className="brand-icon"><ServerIcon size={16} /></div>
+              <span>frit</span>
             </div>
-
-            {sess.tunnels.length === 0 ? (
-              <div className="empty-state" style={{ padding: 20 }}>该客户端暂未绑定转发端口。</div>
-            ) : (
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>服务端监听</th>
-                      <th>客户端目标</th>
-                      <th>活跃连接</th>
-                      <th>流量 (↑ / ↓)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sess.tunnels.map((t) => (
-                      <tr key={t.id}>
-                        <td className="mono" style={{ color: 'var(--muted)', fontSize: 12.5 }}>{t.id}</td>
-                        <td className="mono" style={{ color: '#93b4ff' }}>{t.listenAddr}</td>
-                        <td className="mono">{t.localIP}:{t.localPort}</td>
-                        <td>{t.activeConns}</td>
-                        <td className="mono" style={{ fontSize: 12.5 }}>
-                          ↑ {formatBytes(t.txBytes)} / ↓ {formatBytes(t.rxBytes)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+            <span className="mode-pill">Server</span>
+            <span className="badge badge-green"><span className="badge-dot" />运行中</span>
+            {status?.startedAt && (
+              <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                已运行 {formatDuration(status.startedAt)}
+              </span>
             )}
           </div>
-        ))
-      )}
-    </div>
+          <div className="topbar-right">
+            <span style={{ fontSize: 13, color: 'var(--text-muted)', marginRight: 4 }}>{username}</span>
+            <button className="btn btn-icon" onClick={onToggleTheme} title="切换明暗主题">
+              {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={onLogout}>
+              <LogOut size={14} /> 退出
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="app-shell">
+        {(err || actionErr) && <div className="alert-err">{actionErr || err}</div>}
+
+        <div className="kpi-grid">
+          <div className="kpi-card">
+            <div className="kpi-label"><ServerIcon size={14} /> 主监听地址</div>
+            <div className="kpi-value mono" style={{ fontSize: 15 }}>{status?.listenAddr || '-'}</div>
+            <div className="kpi-sub">控制与数据复用端口</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label"><Wifi size={14} /> 在线客户端</div>
+            <div className="kpi-value">{status?.sessions.length ?? 0}</div>
+            <div className="kpi-sub">活跃转发端口：{status?.tunnelCount ?? 0}</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label"><Activity size={14} /> 活跃连接</div>
+            <div className="kpi-value">{status?.activeConns ?? 0}</div>
+            <div className="kpi-sub">全部转发实时连接数</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">累计流量</div>
+            <div className="kpi-value" style={{ fontSize: 16 }}>
+              ↑ {formatBytes(status?.txBytes ?? 0)} / ↓ {formatBytes(status?.rxBytes ?? 0)}
+            </div>
+            <div className="kpi-sub">回传外部 / 外部进入</div>
+          </div>
+        </div>
+
+        {!status || status.sessions.length === 0 ? (
+          <div className="panel">
+            <div className="empty-state">当前没有在线客户端连接。</div>
+          </div>
+        ) : (
+          status.sessions.map((sess) => (
+            <div className="panel" key={sess.id}>
+              <div className="panel-head">
+                <div>
+                  <div className="panel-title mono">
+                    <span className="badge badge-green"><span className="badge-dot" />在线</span>
+                    {sess.id}
+                  </div>
+                  <div className="session-meta" style={{ marginTop: 6 }}>
+                    <span>来源 <span className="mono">{sess.remoteAddr}</span></span>
+                    <span>在线 {formatDuration(sess.connectedAt)}</span>
+                    <span>RTT {sess.rttMs > 0 ? `${sess.rttMs} ms` : '-'}</span>
+                    <span>连接 {sess.activeConns}</span>
+                    <span>流量 ↑ {formatBytes(sess.txBytes)} / ↓ {formatBytes(sess.rxBytes)}</span>
+                  </div>
+                </div>
+                <button
+                  className="btn btn-danger-outline btn-sm"
+                  disabled={busyId === sess.id}
+                  onClick={() => handleKick(sess.id)}
+                >
+                  <Unplug size={14} /> 断开会话
+                </button>
+              </div>
+
+              {sess.tunnels.length === 0 ? (
+                <div className="empty-state" style={{ padding: 24 }}>该客户端暂未绑定转发端口。</div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>服务端监听</th>
+                        <th>客户端目标</th>
+                        <th>活跃连接</th>
+                        <th>流量 (↑ / ↓)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sess.tunnels.map((t) => (
+                        <tr key={t.id}>
+                          <td className="mono" style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{t.id}</td>
+                          <td className="mono remote-addr">{t.listenAddr}</td>
+                          <td className="mono">{t.localIP}:{t.localPort}</td>
+                          <td>{t.activeConns}</td>
+                          <td className="mono" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                            ↑ {formatBytes(t.txBytes)} / ↓ {formatBytes(t.rxBytes)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ))
+        )}
+      </main>
+    </>
   );
 }
