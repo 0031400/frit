@@ -58,7 +58,6 @@ type rawServer struct {
 }
 
 type rawTunnel struct {
-	ID         string `json:"id,omitempty"`
 	LocalIP    string `json:"localIP"`
 	LocalPort  int    `json:"localPort"`
 	RemoteIP   string `json:"remoteIP"`
@@ -133,11 +132,10 @@ func LoadClient(path string) (*Client, error) {
 		return nil, fmt.Errorf("client config: %w", err)
 	}
 
-	seenID := make(map[string]struct{}, len(raw.Tunnels))
 	tunnels := make([]protocol.TunnelSpec, 0, len(raw.Tunnels))
 	for i, rt := range raw.Tunnels {
 		t := protocol.TunnelSpec{
-			ID:         strings.TrimSpace(rt.ID),
+			ID:         NewTunnelID(),
 			LocalIP:    strings.TrimSpace(rt.LocalIP),
 			LocalPort:  rt.LocalPort,
 			RemoteIP:   strings.TrimSpace(rt.RemoteIP),
@@ -147,21 +145,14 @@ func LoadClient(path string) (*Client, error) {
 		if rt.Enabled != nil {
 			t.Enabled = *rt.Enabled
 		}
-		if t.ID == "" {
-			t.ID = NewTunnelID()
-		}
 		if t.LocalIP == "" {
 			t.LocalIP = "127.0.0.1"
 		}
 		if t.RemoteIP == "" {
 			t.RemoteIP = "0.0.0.0"
 		}
-		if _, dup := seenID[t.ID]; dup {
-			return nil, fmt.Errorf("client config: duplicate tunnel id %q", t.ID)
-		}
-		seenID[t.ID] = struct{}{}
 		if !ValidPort(t.LocalPort) || !ValidPort(t.RemotePort) {
-			return nil, fmt.Errorf("client config: tunnel #%d (%s) has an invalid port", i+1, t.ID)
+			return nil, fmt.Errorf("client config: tunnel #%d has an invalid port", i+1)
 		}
 		tunnels = append(tunnels, t)
 	}
@@ -187,7 +178,6 @@ func SaveClientTunnels(cfg Client, tunnels []protocol.TunnelSpec) error {
 	for _, t := range tunnels {
 		en := t.Enabled
 		rawTunnels = append(rawTunnels, rawTunnel{
-			ID:         t.ID,
 			LocalIP:    t.LocalIP,
 			LocalPort:  t.LocalPort,
 			RemoteIP:   t.RemoteIP,

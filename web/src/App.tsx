@@ -406,7 +406,6 @@ function ClientDashboard({
               <table>
                 <thead>
                   <tr>
-                    <th>ID</th>
                     <th>映射方向（本地 → 远端）</th>
                     <th>状态</th>
                     <th>活跃连接</th>
@@ -417,7 +416,6 @@ function ClientDashboard({
                 <tbody>
                   {status.tunnels.map((t) => (
                     <tr key={t.id}>
-                      <td className="mono" style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{t.id}</td>
                       <td className="mono">
                         <span>{t.localIP}:{t.localPort}</span>
                         <span className="arrow-chip"><ArrowRight size={13} style={{ verticalAlign: -2 }} /></span>
@@ -725,7 +723,6 @@ function ServerDashboard({
                   <table>
                     <thead>
                       <tr>
-                        <th>ID</th>
                         <th>服务端监听</th>
                         <th>客户端目标</th>
                         <th>活跃连接</th>
@@ -735,7 +732,6 @@ function ServerDashboard({
                     <tbody>
                       {sess.tunnels.map((t) => (
                         <tr key={t.id}>
-                          <td className="mono" style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{t.id}</td>
                           <td className="mono remote-addr">{t.listenAddr}</td>
                           <td className="mono">{t.localIP}:{t.localPort}</td>
                           <td>{t.activeConns}</td>
