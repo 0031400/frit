@@ -28,6 +28,7 @@ type Web struct {
 
 // Server is the validated configuration of a server instance.
 type Server struct {
+	Path   string // source JSON file path for atomic persistence
 	Listen string
 	PSK    string
 	Debug  bool
@@ -80,10 +81,21 @@ func NewTunnelID() string {
 	return "tun_" + hex.EncodeToString(b[:])
 }
 
+// NewJWTSecret generates a cryptographically random 256-bit hex JWT signing secret.
+func NewJWTSecret() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate jwt secret: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 // ValidPort reports whether port is in the valid TCP range 1..65535.
 func ValidPort(port int) bool { return port > 0 && port <= 65535 }
 
 // LoadServer reads and validates a server JSON config file.
+// If web UI is enabled and web.jwtSecret is empty, a random secret is generated
+// and atomically written back to the config file so browser sessions survive restarts.
 func LoadServer(path string) (*Server, error) {
 	var raw rawServer
 	if err := readJSON(path, &raw); err != nil {
@@ -102,7 +114,17 @@ func LoadServer(path string) (*Server, error) {
 	if err := validateWeb(raw.Web); err != nil {
 		return nil, fmt.Errorf("server config: %w", err)
 	}
+	generated, err := ensureWebJWTSecret(raw.Web)
+	if err != nil {
+		return nil, fmt.Errorf("server config: %w", err)
+	}
+	if generated {
+		if err := writeJSONAtomic(path, raw); err != nil {
+			return nil, fmt.Errorf("server config: persist jwtSecret: %w", err)
+		}
+	}
 	return &Server{
+		Path:   path,
 		Listen: raw.Listen,
 		PSK:    raw.PSK,
 		Debug:  raw.Debug,
@@ -113,6 +135,8 @@ func LoadServer(path string) (*Server, error) {
 }
 
 // LoadClient reads and validates a client JSON config file.
+// If web UI is enabled and web.jwtSecret is empty, a random secret is generated
+// and atomically written back to the config file so browser sessions survive restarts.
 func LoadClient(path string) (*Client, error) {
 	var raw rawClient
 	if err := readJSON(path, &raw); err != nil {
@@ -157,6 +181,16 @@ func LoadClient(path string) (*Client, error) {
 		tunnels = append(tunnels, t)
 	}
 
+	generated, err := ensureWebJWTSecret(raw.Web)
+	if err != nil {
+		return nil, fmt.Errorf("client config: %w", err)
+	}
+	if generated {
+		if err := writeJSONAtomic(path, raw); err != nil {
+			return nil, fmt.Errorf("client config: persist jwtSecret: %w", err)
+		}
+	}
+
 	return &Client{
 		Path:       path,
 		Server:     raw.Server,
@@ -192,17 +226,37 @@ func SaveClientTunnels(cfg Client, tunnels []protocol.TunnelSpec) error {
 		Web:     cfg.Web,
 		Tunnels: rawTunnels,
 	}
-	data, err := json.MarshalIndent(out, "", "  ")
+	return writeJSONAtomic(cfg.Path, out)
+}
+
+func ensureWebJWTSecret(w *Web) (bool, error) {
+	if w == nil || strings.TrimSpace(w.Listen) == "" {
+		return false, nil
+	}
+	w.JWTSecret = strings.TrimSpace(w.JWTSecret)
+	if w.JWTSecret != "" {
+		return false, nil
+	}
+	secret, err := NewJWTSecret()
 	if err != nil {
-		return fmt.Errorf("marshal client config: %w", err)
+		return false, err
+	}
+	w.JWTSecret = secret
+	return true, nil
+}
+
+func writeJSONAtomic(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
 	}
 	data = append(data, '\n')
 
-	tmp := cfg.Path + ".tmp"
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
-	if err := os.Rename(tmp, cfg.Path); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("replace config: %w", err)
 	}

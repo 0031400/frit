@@ -28,42 +28,17 @@ const (
 const usageText = `frit - TCP tunnel with AES-256-GCM encryption and JWT Web UI
 
 Usage:
-  frit server -c <config file>
-  frit client -c <config file>
+  frit server -c <config.json>
+  frit client -c <config.json>
   frit help
 
-frit server -c server.json
-{
-  "listen": "tcp://0.0.0.0:40000",
-  "psk": "shared-secret",
-  "debug": false,
-  "web": {
-    "listen": "127.0.0.1:40001",
-    "username": "admin",
-    "password": "change-me"
-  }
-}
+Commands:
+  server    Run the tunnel server
+  client    Run the tunnel client
+  help      Show this help message
 
-frit client -c client.json
-{
-  "server": "tcp://your-server:40000",
-  "psk": "shared-secret",
-  "debug": false,
-  "web": {
-    "listen": "127.0.0.1:40002",
-    "username": "admin",
-    "password": "change-me"
-  },
-  "tunnels": [
-    {
-      "localIP": "127.0.0.1",
-      "localPort": 8000,
-      "remoteIP": "0.0.0.0",
-      "remotePort": 8000,
-      "enabled": true
-    }
-  ]
-}
+Flags:
+  -c <file> Path to JSON configuration file
 `
 
 // Run executes one CLI invocation and returns the process exit code.
