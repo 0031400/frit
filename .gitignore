@@ -20,5 +20,6 @@
 # IDE 与系统文件
 .vscode/
 .idea/
+.openidea/
 .DS_Store
 Thumbs.db
