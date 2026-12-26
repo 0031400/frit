@@ -30,3 +30,5 @@ Thumbs.db
 /android/local.properties
 *.apk
 *.aab
+*.jks
+*.keystore
