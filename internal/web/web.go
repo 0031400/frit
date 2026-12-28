@@ -72,9 +72,12 @@ func (w *Server) Handler() http.Handler {
 		mux.HandleFunc("DELETE /api/server/sessions/{id}", w.requireAuth(w.handleKickSession))
 	} else {
 		mux.HandleFunc("GET /api/client/status", w.requireAuth(w.handleClientStatus))
-		mux.HandleFunc("POST /api/client/tunnels", w.requireAuth(w.handleAddTunnel))
-		mux.HandleFunc("PATCH /api/client/tunnels/{id}", w.requireAuth(w.handleUpdateTunnel))
-		mux.HandleFunc("DELETE /api/client/tunnels/{id}", w.requireAuth(w.handleRemoveTunnel))
+		mux.HandleFunc("POST /api/client/servers", w.requireAuth(w.handleAddServer))
+		mux.HandleFunc("PATCH /api/client/servers/{serverId}", w.requireAuth(w.handleUpdateServer))
+		mux.HandleFunc("DELETE /api/client/servers/{serverId}", w.requireAuth(w.handleRemoveServer))
+		mux.HandleFunc("POST /api/client/servers/{serverId}/tunnels", w.requireAuth(w.handleAddTunnel))
+		mux.HandleFunc("PATCH /api/client/servers/{serverId}/tunnels/{id}", w.requireAuth(w.handleUpdateTunnel))
+		mux.HandleFunc("DELETE /api/client/servers/{serverId}/tunnels/{id}", w.requireAuth(w.handleRemoveTunnel))
 	}
 
 	// Embedded React SPA
@@ -219,13 +222,13 @@ func (w *Server) handleClientStatus(rw http.ResponseWriter, r *http.Request, _ *
 	writeJSON(rw, http.StatusOK, w.cli.Snapshot())
 }
 
-func (w *Server) handleAddTunnel(rw http.ResponseWriter, r *http.Request, _ *Claims) {
-	var in client.TunnelInput
+func (w *Server) handleAddServer(rw http.ResponseWriter, r *http.Request, _ *Claims) {
+	var in client.ServerInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(rw, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	view, err := w.cli.AddTunnel(in)
+	view, err := w.cli.AddServer(in)
 	if err != nil {
 		writeError(rw, http.StatusBadRequest, err.Error())
 		return
@@ -233,14 +236,62 @@ func (w *Server) handleAddTunnel(rw http.ResponseWriter, r *http.Request, _ *Cla
 	writeJSON(rw, http.StatusCreated, view)
 }
 
+func (w *Server) handleUpdateServer(rw http.ResponseWriter, r *http.Request, _ *Claims) {
+	serverID := r.PathValue("serverId")
+	var in client.ServerInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(rw, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	view, err := w.cli.UpdateServer(serverID, in)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeError(rw, status, err.Error())
+		return
+	}
+	writeJSON(rw, http.StatusOK, view)
+}
+
+func (w *Server) handleRemoveServer(rw http.ResponseWriter, r *http.Request, _ *Claims) {
+	serverID := r.PathValue("serverId")
+	if err := w.cli.RemoveServer(serverID); err != nil {
+		writeError(rw, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(rw, http.StatusOK, map[string]any{"ok": true, "id": serverID})
+}
+
+func (w *Server) handleAddTunnel(rw http.ResponseWriter, r *http.Request, _ *Claims) {
+	serverID := r.PathValue("serverId")
+	var in client.TunnelInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(rw, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	view, err := w.cli.AddTunnel(serverID, in)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeError(rw, status, err.Error())
+		return
+	}
+	writeJSON(rw, http.StatusCreated, view)
+}
+
 func (w *Server) handleUpdateTunnel(rw http.ResponseWriter, r *http.Request, _ *Claims) {
+	serverID := r.PathValue("serverId")
 	id := r.PathValue("id")
 	var in client.TunnelInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(rw, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	view, err := w.cli.UpdateTunnel(id, in)
+	view, err := w.cli.UpdateTunnel(serverID, id, in)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") {
@@ -253,8 +304,9 @@ func (w *Server) handleUpdateTunnel(rw http.ResponseWriter, r *http.Request, _ *
 }
 
 func (w *Server) handleRemoveTunnel(rw http.ResponseWriter, r *http.Request, _ *Claims) {
+	serverID := r.PathValue("serverId")
 	id := r.PathValue("id")
-	if err := w.cli.RemoveTunnel(id); err != nil {
+	if err := w.cli.RemoveTunnel(serverID, id); err != nil {
 		writeError(rw, http.StatusNotFound, err.Error())
 		return
 	}

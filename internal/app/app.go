@@ -102,7 +102,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "config error: %v\n", err)
 			return ExitUsage
 		}
-		logger := newLogger(stderr, cfg.Debug)
+		logger := newLogger(stderr)
 		srv := server.New(*cfg, logger)
 		var webSrv *web.Server
 		if cfg.Web != nil && cfg.Web.Listen != "" {
@@ -118,7 +118,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "config error: %v\n", err)
 			return ExitUsage
 		}
-		logger := newLogger(stderr, cfg.Debug)
+		logger := newLogger(stderr)
 		cli := client.New(*cfg, logger)
 		var webSrv *web.Server
 		if cfg.Web != nil && cfg.Web.Listen != "" {
@@ -177,13 +177,9 @@ func Main(args []string) int {
 	return Run(ctx, args, os.Stdout, os.Stderr)
 }
 
-func newLogger(w io.Writer, debug bool) *slog.Logger {
-	level := slog.LevelInfo
-	if debug {
-		level = slog.LevelDebug
-	}
+func newLogger(w io.Writer) *slog.Logger {
 	handler := slog.NewTextHandler(w, &slog.HandlerOptions{
-		Level: level,
+		Level: slog.LevelInfo,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey && len(groups) == 0 {
 				a.Value = slog.StringValue(a.Value.Time().Format("2006-01-02 15:04:05"))

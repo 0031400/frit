@@ -11,17 +11,16 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import top.withme.frit.MainActivity
-import top.withme.frit.core.ClientSnapshot
-import top.withme.frit.core.ClientState
-import top.withme.frit.core.FritClientEngine
-import top.withme.frit.core.TunnelStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import top.withme.frit.MainActivity
+import top.withme.frit.core.ClientSnapshot
+import top.withme.frit.core.FritClientEngine
+import top.withme.frit.core.TunnelStatus
 
 class FritForegroundService : Service() {
     companion object {
@@ -65,7 +64,7 @@ class FritForegroundService : Service() {
                     observing = true
                     scope.launch {
                         FritClientEngine.snapshot.collectLatest { snap ->
-                            if (snap.state == ClientState.STOPPED) {
+                            if (!snap.running) {
                                 stopForeground(STOP_FOREGROUND_REMOVE)
                                 stopSelf()
                             } else {
@@ -113,8 +112,9 @@ class FritForegroundService : Service() {
             Intent(this, FritForegroundService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val listening = snap.tunnels.count { it.status == TunnelStatus.LISTENING }
-        val text = "${snap.state.label} · 监听 $listening/${snap.tunnels.size} · 活跃连接 ${snap.activeConns}"
+        val totalTunnels = snap.servers.sumOf { it.tunnels.size }
+        val listening = snap.servers.sumOf { srv -> srv.tunnels.count { it.status == TunnelStatus.LISTENING } }
+        val text = "已连 ${snap.connectedServers}/${snap.totalServers} 服务端 · 监听 $listening/$totalTunnels · 活跃连接 ${snap.activeConns}"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)

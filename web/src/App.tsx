@@ -18,10 +18,12 @@ import {
   api,
   ApiError,
   AppMode,
+  ClientServerView,
   ClientStatus,
   formatBytes,
   formatDuration,
   getToken,
+  ServerInput,
   ServerStatus,
   setToken,
   TunnelInput,
@@ -260,8 +262,13 @@ function ClientDashboard({
   onLogout: () => void;
 }) {
   const [status, err, refresh] = useLiveStatus<ClientStatus>(() => api.clientStatus(), onLogout);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState<TunnelView | null>(null);
+  const [serverModalOpen, setServerModalOpen] = useState(false);
+  const [editingServer, setEditingServer] = useState<ClientServerView | null>(null);
+  const [tunnelModalTarget, setTunnelModalTarget] = useState<{
+    serverId: string;
+    serverAddr: string;
+    initial: TunnelView | null;
+  } | null>(null);
   const [busyId, setBusyId] = useState<string>('');
   const [actionErr, setActionErr] = useState('');
 
@@ -273,6 +280,8 @@ function ClientDashboard({
         return <span className="badge badge-red"><span className="badge-dot" />PSK 鉴权失败</span>;
       case 'reconnecting':
         return <span className="badge badge-amber"><span className="badge-dot" />重连中</span>;
+      case 'disabled':
+        return <span className="badge badge-gray"><span className="badge-dot" />已停用</span>;
       default:
         return <span className="badge badge-gray"><span className="badge-dot" />连接中</span>;
     }
@@ -293,11 +302,11 @@ function ClientDashboard({
     }
   };
 
-  const handleToggle = async (t: TunnelView) => {
-    setBusyId(t.id);
+  const handleToggleServer = async (s: ClientServerView) => {
+    setBusyId(s.id);
     setActionErr('');
     try {
-      await api.updateTunnel(t.id, { enabled: !t.enabled });
+      await api.updateServer(s.id, { enabled: !s.enabled });
       await refresh();
     } catch (e: any) {
       if (e instanceof ApiError && e.status === 401) onLogout();
@@ -307,12 +316,12 @@ function ClientDashboard({
     }
   };
 
-  const handleDelete = async (t: TunnelView) => {
-    if (!confirm(`确定删除转发 ${t.localIP}:${t.localPort} -> ${t.remoteIP}:${t.remotePort} 吗？`)) return;
-    setBusyId(t.id);
+  const handleDeleteServer = async (s: ClientServerView) => {
+    if (!confirm(`确定删除服务端 ${s.serverAddr} 及其下全部 ${s.tunnels.length} 条转发规则吗？`)) return;
+    setBusyId(s.id);
     setActionErr('');
     try {
-      await api.removeTunnel(t.id);
+      await api.removeServer(s.id);
       await refresh();
     } catch (e: any) {
       if (e instanceof ApiError && e.status === 401) onLogout();
@@ -322,7 +331,41 @@ function ClientDashboard({
     }
   };
 
-  const listeningCount = status?.tunnels.filter((t) => t.status === 'listening').length ?? 0;
+  const handleToggleTunnel = async (serverId: string, t: TunnelView) => {
+    setBusyId(t.id);
+    setActionErr('');
+    try {
+      await api.updateTunnel(serverId, t.id, { enabled: !t.enabled });
+      await refresh();
+    } catch (e: any) {
+      if (e instanceof ApiError && e.status === 401) onLogout();
+      else setActionErr(e?.message || '操作失败');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const handleDeleteTunnel = async (serverId: string, t: TunnelView) => {
+    if (!confirm(`确定删除转发 ${t.localIP}:${t.localPort} -> ${t.remoteIP}:${t.remotePort} 吗？`)) return;
+    setBusyId(t.id);
+    setActionErr('');
+    try {
+      await api.removeTunnel(serverId, t.id);
+      await refresh();
+    } catch (e: any) {
+      if (e instanceof ApiError && e.status === 401) onLogout();
+      else setActionErr(e?.message || '删除失败');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const servers = status?.servers ?? [];
+  const totalTunnels = servers.reduce((acc, s) => acc + s.tunnels.length, 0);
+  const listeningCount = servers.reduce(
+    (acc, s) => acc + s.tunnels.filter((t) => t.status === 'listening').length,
+    0
+  );
 
   return (
     <>
@@ -334,12 +377,10 @@ function ClientDashboard({
               <span>frit</span>
             </div>
             <span className="mode-pill">Client</span>
-            {stateBadge(status?.state)}
-            {status?.sessionId && (
-              <span className="mono" style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                {status.sessionId}
-              </span>
-            )}
+            <span className={`badge ${(status?.connectedServers ?? 0) > 0 ? 'badge-green' : 'badge-gray'}`}>
+              <span className="badge-dot" />
+              已连 {status?.connectedServers ?? 0} / {status?.totalServers ?? 0}
+            </span>
           </div>
           <div className="topbar-right">
             <span style={{ fontSize: 13, color: 'var(--text-muted)', marginRight: 4 }}>{username}</span>
@@ -354,27 +395,25 @@ function ClientDashboard({
       </header>
 
       <main className="app-shell">
-        {(err || actionErr || status?.lastError) && (
-          <div className="alert-err">{actionErr || err || status?.lastError}</div>
+        {(err || actionErr) && (
+          <div className="alert-err">{actionErr || err}</div>
         )}
 
         <div className="kpi-grid">
           <div className="kpi-card">
-            <div className="kpi-label"><Wifi size={14} /> 服务端</div>
-            <div className="kpi-value mono" style={{ fontSize: 15 }}>{status?.serverAddr || '-'}</div>
-            <div className="kpi-sub">
-              {status?.connectedAt ? `已在线 ${formatDuration(status.connectedAt)}` : '未建立会话'}
-            </div>
+            <div className="kpi-label"><Wifi size={14} /> 服务端连接</div>
+            <div className="kpi-value">{status?.connectedServers ?? 0} / {status?.totalServers ?? 0}</div>
+            <div className="kpi-sub">在线 / 已配置服务端</div>
           </div>
           <div className="kpi-card">
             <div className="kpi-label"><ServerIcon size={14} /> 转发规则</div>
-            <div className="kpi-value">{listeningCount} / {status?.tunnels.length ?? 0}</div>
+            <div className="kpi-value">{listeningCount} / {totalTunnels}</div>
             <div className="kpi-sub">监听中 / 总规则数</div>
           </div>
           <div className="kpi-card">
             <div className="kpi-label"><Activity size={14} /> 活跃连接</div>
             <div className="kpi-value">{status?.activeConns ?? 0}</div>
-            <div className="kpi-sub">当前正在转发的 TCP 连接</div>
+            <div className="kpi-sub">全部服务端实时连接数</div>
           </div>
           <div className="kpi-card">
             <div className="kpi-label">累计流量</div>
@@ -385,95 +424,183 @@ function ClientDashboard({
           </div>
         </div>
 
-        <div className="panel">
-          <div className="panel-head">
-            <div className="panel-title">动态转发规则</div>
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                setEditing(null);
-                setModalOpen(true);
-              }}
-            >
-              <Plus size={15} /> 添加转发
-            </button>
-          </div>
-
-          {!status || status.tunnels.length === 0 ? (
-            <div className="empty-state">暂无转发规则，点击右上角「添加转发」即时生效。</div>
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>映射方向（本地 → 远端）</th>
-                    <th>状态</th>
-                    <th>活跃连接</th>
-                    <th>流量 (↑ / ↓)</th>
-                    <th style={{ textAlign: 'right' }}>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {status.tunnels.map((t) => (
-                    <tr key={t.id}>
-                      <td className="mono">
-                        <span>{t.localIP}:{t.localPort}</span>
-                        <span className="arrow-chip"><ArrowRight size={13} style={{ verticalAlign: -2 }} /></span>
-                        <span className="remote-addr">{t.remoteIP}:{t.remotePort}</span>
-                      </td>
-                      <td>
-                        {tunnelBadge(t)}
-                        {t.error && <div className="err-hint">{t.error}</div>}
-                      </td>
-                      <td>{t.activeConns}</td>
-                      <td className="mono" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                        ↑ {formatBytes(t.txBytes)} / ↓ {formatBytes(t.rxBytes)}
-                      </td>
-                      <td>
-                        <div className="actions" style={{ justifyContent: 'flex-end' }}>
-                          <button
-                            className="btn btn-ghost btn-sm"
-                            disabled={busyId === t.id}
-                            onClick={() => handleToggle(t)}
-                          >
-                            <Power size={13} /> {t.enabled ? '停用' : '启用'}
-                          </button>
-                          <button
-                            className="btn btn-icon"
-                            disabled={busyId === t.id}
-                            onClick={() => {
-                              setEditing(t);
-                              setModalOpen(true);
-                            }}
-                            title="编辑"
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            className="btn btn-icon btn-danger"
-                            disabled={busyId === t.id}
-                            onClick={() => handleDelete(t)}
-                            title="删除"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+          <div style={{ fontSize: 15, fontWeight: 600 }}>服务端与转发规则</div>
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              setEditingServer(null);
+              setServerModalOpen(true);
+            }}
+          >
+            <Plus size={15} /> 添加服务端
+          </button>
         </div>
+
+        {servers.length === 0 ? (
+          <div className="panel">
+            <div className="empty-state">暂未配置服务端，点击右上角「添加服务端」开始连接。</div>
+          </div>
+        ) : (
+          servers.map((srv) => (
+            <div className="panel" key={srv.id}>
+              <div className="panel-head">
+                <div>
+                  <div className="panel-title mono">
+                    {stateBadge(srv.state)}
+                    <span>{srv.serverAddr}</span>
+                  </div>
+                  <div className="session-meta" style={{ marginTop: 6 }}>
+                    {srv.sessionId && <span>会话 <span className="mono">{srv.sessionId}</span></span>}
+                    <span>{srv.connectedAt ? `已在线 ${formatDuration(srv.connectedAt)}` : '未建立会话'}</span>
+                    <span>连接 {srv.activeConns}</span>
+                    <span>流量 ↑ {formatBytes(srv.txBytes)} / ↓ {formatBytes(srv.rxBytes)}</span>
+                  </div>
+                </div>
+                <div className="actions">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() =>
+                      setTunnelModalTarget({
+                        serverId: srv.id,
+                        serverAddr: srv.serverAddr,
+                        initial: null,
+                      })
+                    }
+                  >
+                    <Plus size={14} /> 添加转发
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    disabled={busyId === srv.id}
+                    onClick={() => handleToggleServer(srv)}
+                  >
+                    <Power size={13} /> {srv.enabled ? '停用' : '启用'}
+                  </button>
+                  <button
+                    className="btn btn-icon"
+                    disabled={busyId === srv.id}
+                    onClick={() => {
+                      setEditingServer(srv);
+                      setServerModalOpen(true);
+                    }}
+                    title="编辑服务端"
+                  >
+                    <Pencil size={14} />
+                  </button>
+                  <button
+                    className="btn btn-icon btn-danger"
+                    disabled={busyId === srv.id}
+                    onClick={() => handleDeleteServer(srv)}
+                    title="删除服务端"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {srv.lastError && (
+                <div className="alert-err" style={{ margin: '12px 20px 0' }}>
+                  {srv.lastError}
+                </div>
+              )}
+
+              {srv.tunnels.length === 0 ? (
+                <div className="empty-state" style={{ padding: 24 }}>
+                  该服务端暂无转发规则，点击「添加转发」即时生效。
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>映射方向（本地 → 远端）</th>
+                        <th>状态</th>
+                        <th>活跃连接</th>
+                        <th>流量 (↑ / ↓)</th>
+                        <th style={{ textAlign: 'right' }}>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {srv.tunnels.map((t) => (
+                        <tr key={t.id}>
+                          <td className="mono">
+                            <span>{t.localIP}:{t.localPort}</span>
+                            <span className="arrow-chip"><ArrowRight size={13} style={{ verticalAlign: -2 }} /></span>
+                            <span className="remote-addr">{t.remoteIP}:{t.remotePort}</span>
+                          </td>
+                          <td>
+                            {tunnelBadge(t)}
+                            {t.error && <div className="err-hint">{t.error}</div>}
+                          </td>
+                          <td>{t.activeConns}</td>
+                          <td className="mono" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                            ↑ {formatBytes(t.txBytes)} / ↓ {formatBytes(t.rxBytes)}
+                          </td>
+                          <td>
+                            <div className="actions" style={{ justifyContent: 'flex-end' }}>
+                              <button
+                                className="btn btn-ghost btn-sm"
+                                disabled={busyId === t.id}
+                                onClick={() => handleToggleTunnel(srv.id, t)}
+                              >
+                                <Power size={13} /> {t.enabled ? '停用' : '启用'}
+                              </button>
+                              <button
+                                className="btn btn-icon"
+                                disabled={busyId === t.id}
+                                onClick={() =>
+                                  setTunnelModalTarget({
+                                    serverId: srv.id,
+                                    serverAddr: srv.serverAddr,
+                                    initial: t,
+                                  })
+                                }
+                                title="编辑"
+                              >
+                                <Pencil size={14} />
+                              </button>
+                              <button
+                                className="btn btn-icon btn-danger"
+                                disabled={busyId === t.id}
+                                onClick={() => handleDeleteTunnel(srv.id, t)}
+                                title="删除"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ))
+        )}
       </main>
 
-      {modalOpen && (
-        <TunnelModal
-          initial={editing}
-          onClose={() => setModalOpen(false)}
+      {serverModalOpen && (
+        <ServerModal
+          initial={editingServer}
+          onClose={() => setServerModalOpen(false)}
           onSaved={async () => {
-            setModalOpen(false);
+            setServerModalOpen(false);
+            await refresh();
+          }}
+          onUnauthorized={onLogout}
+        />
+      )}
+
+      {tunnelModalTarget && (
+        <TunnelModal
+          serverId={tunnelModalTarget.serverId}
+          serverAddr={tunnelModalTarget.serverAddr}
+          initial={tunnelModalTarget.initial}
+          onClose={() => setTunnelModalTarget(null)}
+          onSaved={async () => {
+            setTunnelModalTarget(null);
             await refresh();
           }}
           onUnauthorized={onLogout}
@@ -483,12 +610,112 @@ function ClientDashboard({
   );
 }
 
-function TunnelModal({
+function ServerModal({
   initial,
   onClose,
   onSaved,
   onUnauthorized,
 }: {
+  initial: ClientServerView | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+  onUnauthorized: () => void;
+}) {
+  const [serverAddr, setServerAddr] = useState(initial?.serverAddr || 'tcp://');
+  const [psk, setPsk] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const addr = serverAddr.trim();
+    if (!addr.startsWith('tcp://')) {
+      setError('服务端地址必须以 tcp:// 开头');
+      return;
+    }
+    if (!initial && !psk) {
+      setError('请输入共享密钥 (PSK)');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const payload: ServerInput = {
+        server: addr,
+        enabled: initial ? initial.enabled : true,
+      };
+      if (psk) {
+        payload.psk = psk;
+      }
+      if (initial) {
+        await api.updateServer(initial.id, payload);
+      } else {
+        await api.addServer(payload);
+      }
+      await onSaved();
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+      } else {
+        setError(err?.message || '保存失败');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form className="modal-card" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <h3 className="modal-title">{initial ? '编辑服务端' : '添加服务端'}</h3>
+        {error && <div className="alert-err">{error}</div>}
+
+        <div className="field">
+          <label>服务端地址</label>
+          <input
+            className="input mono"
+            placeholder="tcp://your-server:40000"
+            value={serverAddr}
+            onChange={(e) => setServerAddr(e.target.value)}
+            required
+          />
+        </div>
+
+        <div className="field">
+          <label>共享密钥 (PSK)</label>
+          <input
+            className="input mono"
+            type="password"
+            placeholder={initial ? '留空保持原 PSK 不变' : '与服务端一致的 PSK'}
+            value={psk}
+            onChange={(e) => setPsk(e.target.value)}
+            required={!initial}
+          />
+        </div>
+
+        <div className="modal-foot">
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
+            取消
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? '保存中...' : '保存'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function TunnelModal({
+  serverId,
+  serverAddr,
+  initial,
+  onClose,
+  onSaved,
+  onUnauthorized,
+}: {
+  serverId: string;
+  serverAddr: string;
   initial: TunnelView | null;
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -520,9 +747,9 @@ function TunnelModal({
         enabled: initial ? initial.enabled : true,
       };
       if (initial) {
-        await api.updateTunnel(initial.id, payload);
+        await api.updateTunnel(serverId, initial.id, payload);
       } else {
-        await api.addTunnel(payload);
+        await api.addTunnel(serverId, payload);
       }
       await onSaved();
     } catch (err: any) {
@@ -540,6 +767,9 @@ function TunnelModal({
     <div className="modal-backdrop" onClick={onClose}>
       <form className="modal-card" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
         <h3 className="modal-title">{initial ? '编辑转发规则' : '添加转发规则'}</h3>
+        <div className="mono" style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: -8, marginBottom: 14 }}>
+          {serverAddr}
+        </div>
         {error && <div className="alert-err">{error}</div>}
 
         <div className="field">

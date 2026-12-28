@@ -4,6 +4,7 @@ import java.security.SecureRandom
 
 enum class ClientState(val label: String) {
     STOPPED("已停止"),
+    DISABLED("已停用"),
     CONNECTING("连接中"),
     CONNECTED("已连接"),
     RECONNECTING("重连中"),
@@ -36,16 +37,20 @@ data class TunnelSnapshot(
     val rxBytes: Long = 0,
 )
 
-data class AppConfig(
+data class ServerConfig(
+    val id: String = newServerId(), // 纯内存运行期生成，不持久化
     val server: String = "tcp://127.0.0.1:40000",
     val psk: String = "",
+    val enabled: Boolean = true,
     val tunnels: List<TunnelRule> = emptyList(),
 )
 
-data class ClientSnapshot(
+data class ServerSnapshot(
+    val id: String,
+    val serverAddr: String,
+    val hasPsk: Boolean,
+    val enabled: Boolean,
     val state: ClientState = ClientState.STOPPED,
-    val serverAddr: String = "tcp://127.0.0.1:40000",
-    val psk: String = "",
     val sessionId: String = "",
     val lastError: String = "",
     val connectedAtMs: Long? = null,
@@ -55,7 +60,27 @@ data class ClientSnapshot(
     val tunnels: List<TunnelSnapshot> = emptyList(),
 )
 
+data class AppConfig(
+    val servers: List<ServerConfig> = emptyList(),
+)
+
+data class ClientSnapshot(
+    val running: Boolean = false,
+    val connectedServers: Int = 0,
+    val totalServers: Int = 0,
+    val activeConns: Long = 0,
+    val txBytes: Long = 0,
+    val rxBytes: Long = 0,
+    val servers: List<ServerSnapshot> = emptyList(),
+)
+
 private val secureRandom = SecureRandom()
+
+fun newServerId(): String {
+    val bytes = ByteArray(4)
+    secureRandom.nextBytes(bytes)
+    return "srv_" + bytes.joinToString("") { "%02x".format(it) }
+}
 
 fun newTunnelId(): String {
     val bytes = ByteArray(4)

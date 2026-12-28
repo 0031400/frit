@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 全局单例客户端引擎，供 Compose UI 与前台 Service 共享，不使用任何 Web 服务。
+ * 全局单例多服务端客户端引擎，供 Compose UI 与前台 Service 共享，不使用任何 Web 服务。
  */
 object FritClientEngine {
     private const val MIN_BACKOFF_MS = 2_000L
@@ -38,24 +38,9 @@ object FritClientEngine {
     private val lock = Any()
 
     private var storage: FritStorage? = null
-    private var serverAddr: String = "tcp://127.0.0.1:40000"
-    private var psk: String = ""
-    private val order = mutableListOf<String>()
-    private val entries = mutableMapOf<String, TunnelEntry>()
-
-    private var state: ClientState = ClientState.STOPPED
-    private var sessionId: String = ""
-    private var lastError: String = ""
-    private var connectedAtMs: Long? = null
-    private var runJob: Job? = null
-
-    @Volatile
-    private var activeControl: ActiveControl? = null
-
-    private val trackedSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
-    private val totalActive = AtomicLong(0)
-    private val totalTx = AtomicLong(0)
-    private val totalRx = AtomicLong(0)
+    private var running: Boolean = false
+    private val serverOrder = mutableListOf<String>()
+    private val workers = mutableMapOf<String, ServerWorker>()
 
     private val _snapshot = MutableStateFlow(ClientSnapshot())
     val snapshot: StateFlow<ClientSnapshot> = _snapshot.asStateFlow()
@@ -95,91 +80,213 @@ object FritClientEngine {
         }
     }
 
+    private class ServerWorker(
+        val id: String,
+        var serverAddr: String,
+        var psk: String,
+        var enabled: Boolean,
+    ) {
+        val tunnelOrder = mutableListOf<String>()
+        val entries = mutableMapOf<String, TunnelEntry>()
+
+        var state: ClientState = if (enabled) ClientState.STOPPED else ClientState.DISABLED
+        var sessionId: String = ""
+        var lastError: String = ""
+        var connectedAtMs: Long? = null
+        var runJob: Job? = null
+
+        @Volatile
+        var activeControl: ActiveControl? = null
+
+        val trackedSockets: MutableSet<Socket> =
+            Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+        val activeConns = AtomicLong(0)
+        val txBytes = AtomicLong(0)
+        val rxBytes = AtomicLong(0)
+    }
+
     fun init(context: Context) {
         synchronized(lock) {
             if (storage != null) return
             val s = FritStorage(context.applicationContext)
             storage = s
             val cfg = s.load()
-            serverAddr = cfg.server
-            psk = cfg.psk
-            order.clear()
-            entries.clear()
-            for (rule in cfg.tunnels) {
-                order.add(rule.id)
-                entries[rule.id] = TunnelEntry(
-                    rule = rule,
-                    status = if (rule.enabled) TunnelStatus.DISCONNECTED else TunnelStatus.DISABLED,
+            serverOrder.clear()
+            workers.clear()
+            for (srv in cfg.servers) {
+                val w = ServerWorker(
+                    id = srv.id,
+                    serverAddr = srv.server,
+                    psk = srv.psk,
+                    enabled = srv.enabled,
                 )
+                for (rule in srv.tunnels) {
+                    w.tunnelOrder.add(rule.id)
+                    w.entries[rule.id] = TunnelEntry(
+                        rule = rule,
+                        status = if (rule.enabled) TunnelStatus.DISCONNECTED else TunnelStatus.DISABLED,
+                    )
+                }
+                serverOrder.add(w.id)
+                workers[w.id] = w
             }
             emitLocked()
         }
     }
 
-    fun isRunning(): Boolean = synchronized(lock) { runJob?.isActive == true }
-
-    fun updateServerConfig(newServer: String, newPsk: String): Result<Unit> {
-        val cleanServer = newServer.trim()
-        val cleanPsk = newPsk.trim()
-        runCatching { parseTcpServer(cleanServer) }.onFailure { return Result.failure(it) }
-        if (cleanPsk.isEmpty()) {
-            return Result.failure(IllegalArgumentException("PSK 不能为空"))
-        }
-
-        val wasRunning: Boolean
-        synchronized(lock) {
-            serverAddr = cleanServer
-            psk = cleanPsk
-            persistLocked()
-            wasRunning = runJob?.isActive == true
-            emitLocked()
-        }
-        if (wasRunning) {
-            stop()
-            start()
-        }
-        return Result.success(Unit)
-    }
+    fun isRunning(): Boolean = synchronized(lock) { running }
 
     fun start(): Result<Unit> {
         synchronized(lock) {
-            runCatching { parseTcpServer(serverAddr) }.onFailure { return Result.failure(it) }
-            if (psk.isBlank()) {
-                return Result.failure(IllegalArgumentException("请先配置服务端 PSK"))
+            if (workers.isEmpty()) {
+                return Result.failure(IllegalArgumentException("请先添加至少一个服务端"))
             }
-            if (runJob?.isActive == true) return Result.success(Unit)
-            state = ClientState.CONNECTING
-            lastError = ""
+            val enabledWorkers = serverOrder.mapNotNull { workers[it] }.filter { it.enabled }
+            if (enabledWorkers.isEmpty()) {
+                return Result.failure(IllegalArgumentException("请至少启用一个服务端"))
+            }
+            for (w in enabledWorkers) {
+                runCatching { parseTcpServer(w.serverAddr) }.onFailure {
+                    return Result.failure(IllegalArgumentException("${w.serverAddr}: ${it.message}"))
+                }
+                if (w.psk.isBlank()) {
+                    return Result.failure(IllegalArgumentException("${w.serverAddr}: 请先配置 PSK"))
+                }
+            }
+            if (running) return Result.success(Unit)
+            running = true
+            for (w in enabledWorkers) {
+                startWorkerLocked(w)
+            }
             emitLocked()
-
-            runJob = scope.launch { runLoop() }
         }
         return Result.success(Unit)
     }
 
     fun stop() {
-        val jobToCancel: Job?
+        val jobsToCancel = mutableListOf<Job>()
+        val socketsToClose = mutableListOf<Socket>()
         synchronized(lock) {
-            jobToCancel = runJob
-            runJob = null
-            activeControl = null
-            state = ClientState.STOPPED
-            sessionId = ""
-            connectedAtMs = null
-            lastError = ""
-            for (e in entries.values) {
-                if (e.rule.enabled) {
-                    e.status = TunnelStatus.DISCONNECTED
-                    e.error = ""
+            running = false
+            for (w in workers.values) {
+                w.runJob?.let { jobsToCancel.add(it) }
+                w.runJob = null
+                w.activeControl = null
+                w.state = if (w.enabled) ClientState.STOPPED else ClientState.DISABLED
+                w.sessionId = ""
+                w.connectedAtMs = null
+                w.lastError = ""
+                for (e in w.entries.values) {
+                    if (e.rule.enabled) {
+                        e.status = TunnelStatus.DISCONNECTED
+                        e.error = ""
+                    }
                 }
+                socketsToClose.addAll(drainWorkerSockets(w))
             }
             emitLocked()
         }
-        jobToCancel?.cancel()
-        closeAllSockets()
+        for (j in jobsToCancel) j.cancel()
+        for (s in socketsToClose) runCatching { s.close() }
     }
 
-    fun addTunnel(localIP: String, localPort: Int, remoteIP: String, remotePort: Int): Result<Unit> {
+    fun addServer(serverAddr: String, psk: String, enabled: Boolean = true): Result<Unit> {
+        val cleanServer = serverAddr.trim()
+        val cleanPsk = psk.trim()
+        runCatching { parseTcpServer(cleanServer) }.onFailure { return Result.failure(it) }
+        if (cleanPsk.isEmpty()) {
+            return Result.failure(IllegalArgumentException("PSK 不能为空"))
+        }
+
+        synchronized(lock) {
+            val w = ServerWorker(
+                id = newServerId(),
+                serverAddr = cleanServer,
+                psk = cleanPsk,
+                enabled = enabled,
+            )
+            serverOrder.add(w.id)
+            workers[w.id] = w
+            persistLocked()
+            if (running && w.enabled) {
+                startWorkerLocked(w)
+            }
+            emitLocked()
+        }
+        return Result.success(Unit)
+    }
+
+    fun updateServer(
+        serverId: String,
+        serverAddr: String? = null,
+        psk: String? = null,
+        enabled: Boolean? = null,
+    ): Result<Unit> {
+        var jobToCancel: Job? = null
+        var socketsToClose: List<Socket> = emptyList()
+
+        synchronized(lock) {
+            val w = workers[serverId] ?: return Result.failure(IllegalArgumentException("服务端不存在"))
+            val nextServer = serverAddr?.trim() ?: w.serverAddr
+            val nextPsk = if (psk == null || psk.trim().isEmpty()) w.psk else psk.trim()
+            val nextEnabled = enabled ?: w.enabled
+
+            runCatching { parseTcpServer(nextServer) }.onFailure { return Result.failure(it) }
+            if (nextPsk.isEmpty()) {
+                return Result.failure(IllegalArgumentException("PSK 不能为空"))
+            }
+
+            val wasEnabled = w.enabled
+            val connChanged = w.serverAddr != nextServer || w.psk != nextPsk
+            w.serverAddr = nextServer
+            w.psk = nextPsk
+            w.enabled = nextEnabled
+            persistLocked()
+
+            if (!running) {
+                w.state = if (nextEnabled) ClientState.STOPPED else ClientState.DISABLED
+                w.lastError = ""
+            } else if (!nextEnabled) {
+                val (j, socks) = stopWorkerLocked(w, ClientState.DISABLED)
+                jobToCancel = j
+                socketsToClose = socks
+            } else if (!wasEnabled || connChanged) {
+                val (j, socks) = stopWorkerLocked(w, ClientState.CONNECTING)
+                jobToCancel = j
+                socketsToClose = socks
+                startWorkerLocked(w)
+            }
+            emitLocked()
+        }
+
+        jobToCancel?.cancel()
+        for (s in socketsToClose) runCatching { s.close() }
+        return Result.success(Unit)
+    }
+
+    fun removeServer(serverId: String) {
+        var jobToCancel: Job? = null
+        var socketsToClose: List<Socket> = emptyList()
+        synchronized(lock) {
+            val w = workers.remove(serverId) ?: return
+            serverOrder.remove(serverId)
+            val (j, socks) = stopWorkerLocked(w, ClientState.STOPPED)
+            jobToCancel = j
+            socketsToClose = socks
+            persistLocked()
+            emitLocked()
+        }
+        jobToCancel?.cancel()
+        for (s in socketsToClose) runCatching { s.close() }
+    }
+
+    fun addTunnel(
+        serverId: String,
+        localIP: String,
+        localPort: Int,
+        remoteIP: String,
+        remotePort: Int,
+    ): Result<Unit> {
         if (!isValidPort(localPort) || !isValidPort(remotePort)) {
             return Result.failure(IllegalArgumentException("端口必须在 1-65535 之间"))
         }
@@ -192,28 +299,31 @@ object FritClientEngine {
             enabled = true,
         )
         val ctrl: ActiveControl?
+        val worker: ServerWorker
         synchronized(lock) {
-            if (entries.values.any {
+            worker = workers[serverId] ?: return Result.failure(IllegalArgumentException("服务端不存在"))
+            if (worker.entries.values.any {
                     it.rule.enabled && it.rule.remoteIP == rule.remoteIP && it.rule.remotePort == rule.remotePort
                 }
             ) {
                 return Result.failure(IllegalArgumentException("远端 ${rule.remoteIP}:${rule.remotePort} 已存在"))
             }
-            ctrl = activeControl
+            ctrl = worker.activeControl
             val initStatus = if (ctrl != null) TunnelStatus.PENDING else TunnelStatus.DISCONNECTED
-            order.add(rule.id)
-            entries[rule.id] = TunnelEntry(rule = rule, status = initStatus)
+            worker.tunnelOrder.add(rule.id)
+            worker.entries[rule.id] = TunnelEntry(rule = rule, status = initStatus)
             persistLocked()
             emitLocked()
         }
 
         if (ctrl != null) {
-            scope.launch { syncAddTunnel(ctrl, rule) }
+            scope.launch { syncAddTunnel(worker, ctrl, rule) }
         }
         return Result.success(Unit)
     }
 
     fun updateTunnel(
+        serverId: String,
         id: String,
         localIP: String? = null,
         localPort: Int? = null,
@@ -224,9 +334,11 @@ object FritClientEngine {
         val oldRule: TunnelRule
         val newRule: TunnelRule
         val ctrl: ActiveControl?
+        val worker: ServerWorker
 
         synchronized(lock) {
-            val entry = entries[id] ?: return Result.failure(IllegalArgumentException("规则不存在"))
+            worker = workers[serverId] ?: return Result.failure(IllegalArgumentException("服务端不存在"))
+            val entry = worker.entries[id] ?: return Result.failure(IllegalArgumentException("规则不存在"))
             oldRule = entry.rule
             val nextLocalIP = localIP?.trim()?.ifBlank { "127.0.0.1" } ?: oldRule.localIP
             val nextLocalPort = localPort ?: oldRule.localPort
@@ -237,7 +349,7 @@ object FritClientEngine {
             if (!isValidPort(nextLocalPort) || !isValidPort(nextRemotePort)) {
                 return Result.failure(IllegalArgumentException("端口必须在 1-65535 之间"))
             }
-            if (nextEnabled && entries.values.any {
+            if (nextEnabled && worker.entries.values.any {
                     it.rule.id != id && it.rule.enabled &&
                         it.rule.remoteIP == nextRemoteIP && it.rule.remotePort == nextRemotePort
                 }
@@ -253,7 +365,7 @@ object FritClientEngine {
                 enabled = nextEnabled,
             )
             entry.rule = newRule
-            ctrl = activeControl
+            ctrl = worker.activeControl
             entry.status = when {
                 !newRule.enabled -> TunnelStatus.DISABLED
                 ctrl == null -> TunnelStatus.DISCONNECTED
@@ -277,10 +389,10 @@ object FritClientEngine {
                     }
                 }
                 if (newRule.enabled && (!oldRule.enabled || remoteChanged)) {
-                    syncAddTunnel(ctrl, newRule)
+                    syncAddTunnel(worker, ctrl, newRule)
                 } else if (newRule.enabled && oldRule.enabled && !remoteChanged) {
                     synchronized(lock) {
-                        entries[id]?.let {
+                        worker.entries[id]?.let {
                             it.status = TunnelStatus.LISTENING
                             it.error = ""
                         }
@@ -292,14 +404,15 @@ object FritClientEngine {
         return Result.success(Unit)
     }
 
-    fun removeTunnel(id: String) {
+    fun removeTunnel(serverId: String, id: String) {
         val wasEnabled: Boolean
         val ctrl: ActiveControl?
         synchronized(lock) {
-            val removed = entries.remove(id) ?: return
-            order.remove(id)
+            val worker = workers[serverId] ?: return
+            val removed = worker.entries.remove(id) ?: return
+            worker.tunnelOrder.remove(id)
             wasEnabled = removed.rule.enabled
-            ctrl = activeControl
+            ctrl = worker.activeControl
             persistLocked()
             emitLocked()
         }
@@ -316,7 +429,36 @@ object FritClientEngine {
         }
     }
 
-    private suspend fun syncAddTunnel(ctrl: ActiveControl, rule: TunnelRule) {
+    private fun startWorkerLocked(w: ServerWorker) {
+        w.state = ClientState.CONNECTING
+        w.lastError = ""
+        lateinit var launched: Job
+        launched = scope.launch { runWorkerLoop(w, launched) }
+        w.runJob = launched
+    }
+
+    private fun stopWorkerLocked(w: ServerWorker, targetState: ClientState): Pair<Job?, List<Socket>> {
+        val job = w.runJob
+        w.runJob = null
+        w.activeControl = null
+        w.state = targetState
+        w.sessionId = ""
+        w.connectedAtMs = null
+        w.lastError = ""
+        for (e in w.entries.values) {
+            if (e.rule.enabled) {
+                e.status = TunnelStatus.DISCONNECTED
+                e.error = ""
+            }
+        }
+        return job to drainWorkerSockets(w)
+    }
+
+    private fun isWorkerJobCurrent(w: ServerWorker, job: Job): Boolean = synchronized(lock) {
+        running && w.enabled && w.runJob === job && workers[w.id] === w
+    }
+
+    private suspend fun syncAddTunnel(w: ServerWorker, ctrl: ActiveControl, rule: TunnelRule) {
         val res = ctrl.request { reqId ->
             JSONObject().apply {
                 put("type", "addTunnelReq")
@@ -325,7 +467,7 @@ object FritClientEngine {
             }
         }
         synchronized(lock) {
-            val entry = entries[rule.id] ?: return
+            val entry = w.entries[rule.id] ?: return
             if (res == null) {
                 entry.status = TunnelStatus.ERROR
                 entry.error = "服务端响应超时"
@@ -340,45 +482,47 @@ object FritClientEngine {
         }
     }
 
-    private suspend fun runLoop() {
+    private suspend fun runWorkerLoop(w: ServerWorker, job: Job) {
         var backoff = MIN_BACKOFF_MS
-        while (scope.isActive && isRunning()) {
-            val (curServer, curPsk) = synchronized(lock) { serverAddr to psk }
+        while (scope.isActive && isWorkerJobCurrent(w, job)) {
+            val (curServer, curPsk) = synchronized(lock) { w.serverAddr to w.psk }
             var connectedOnce = false
             try {
-                connectedOnce = runSession(curServer, curPsk)
+                connectedOnce = runWorkerSession(w, job, curServer, curPsk)
             } catch (e: Exception) {
-                if (!isRunning()) break
+                if (!isWorkerJobCurrent(w, job)) break
                 synchronized(lock) {
-                    state = if (e is AuthFailedException) ClientState.AUTH_FAILED else ClientState.RECONNECTING
-                    lastError = e.message ?: e.javaClass.simpleName
-                    sessionId = ""
-                    connectedAtMs = null
-                    activeControl = null
-                    for (entry in entries.values) {
-                        if (entry.rule.enabled) {
-                            entry.status = TunnelStatus.DISCONNECTED
-                            entry.error = ""
+                    if (w.runJob === job) {
+                        w.state = if (e is AuthFailedException) ClientState.AUTH_FAILED else ClientState.RECONNECTING
+                        w.lastError = e.message ?: e.javaClass.simpleName
+                        w.sessionId = ""
+                        w.connectedAtMs = null
+                        w.activeControl = null
+                        for (entry in w.entries.values) {
+                            if (entry.rule.enabled) {
+                                entry.status = TunnelStatus.DISCONNECTED
+                                entry.error = ""
+                            }
                         }
+                        emitLocked()
                     }
-                    emitLocked()
                 }
             }
-            if (!isRunning()) break
+            if (!isWorkerJobCurrent(w, job)) break
             if (connectedOnce) backoff = MIN_BACKOFF_MS
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
         }
     }
 
-    private fun runSession(curServer: String, curPsk: String): Boolean {
+    private fun runWorkerSession(w: ServerWorker, job: Job, curServer: String, curPsk: String): Boolean {
         val (host, port) = parseTcpServer(curServer)
-        val socket = dialSocket(host, port, CONNECT_TIMEOUT_MS)
+        val socket = dialSocket(w, host, port, CONNECT_TIMEOUT_MS)
         try {
             val wire = FritWire.handshakeClient(socket, curPsk, CONNECT_TIMEOUT_MS)
 
             val enabledRules = synchronized(lock) {
-                order.mapNotNull { entries[it]?.rule }.filter { it.enabled }
+                w.tunnelOrder.mapNotNull { w.entries[it]?.rule }.filter { it.enabled }
             }
             val loginReq = JSONObject().apply {
                 put("type", "loginReq")
@@ -399,15 +543,16 @@ object FritClientEngine {
             val resultsArr = loginRes.optJSONArray("results") ?: JSONArray()
 
             synchronized(lock) {
-                activeControl = ctrl
-                state = ClientState.CONNECTED
-                sessionId = sid
-                lastError = ""
-                connectedAtMs = System.currentTimeMillis()
+                if (w.runJob !== job) return false
+                w.activeControl = ctrl
+                w.state = ClientState.CONNECTED
+                w.sessionId = sid
+                w.lastError = ""
+                w.connectedAtMs = System.currentTimeMillis()
                 for (i in 0 until resultsArr.length()) {
                     val r = resultsArr.getJSONObject(i)
                     val tid = r.optString("id")
-                    val entry = entries[tid] ?: continue
+                    val entry = w.entries[tid] ?: continue
                     if (r.optBoolean("ok", false)) {
                         entry.status = TunnelStatus.LISTENING
                         entry.error = ""
@@ -420,7 +565,7 @@ object FritClientEngine {
             }
 
             wire.setReadTimeout(CONTROL_READ_TIMEOUT_MS)
-            while (isRunning()) {
+            while (isWorkerJobCurrent(w, job)) {
                 val msg = wire.readControl()
                 when (msg.optString("type")) {
                     "ping" -> {
@@ -433,7 +578,7 @@ object FritClientEngine {
                         val tunnelId = msg.optString("tunnelId")
                         val taskId = msg.optInt("taskId")
                         scope.launch {
-                            handleConnectReq(host, port, curPsk, sid, tunnelId, taskId)
+                            handleConnectReq(w, host, port, curPsk, sid, tunnelId, taskId)
                         }
                     }
                     "addTunnelRes", "removeTunnelRes" -> {
@@ -444,13 +589,16 @@ object FritClientEngine {
             return true
         } finally {
             synchronized(lock) {
-                activeControl = null
+                if (w.runJob === job) {
+                    w.activeControl = null
+                }
             }
-            closeSocket(socket)
+            closeSocket(w, socket)
         }
     }
 
     private fun handleConnectReq(
+        w: ServerWorker,
         serverHost: String,
         serverPort: Int,
         curPsk: String,
@@ -458,15 +606,15 @@ object FritClientEngine {
         tunnelId: String,
         taskId: Int,
     ) {
-        val entry = synchronized(lock) { entries[tunnelId] } ?: return
+        val entry = synchronized(lock) { w.entries[tunnelId] } ?: return
         val rule = synchronized(lock) { entry.rule }
         if (!rule.enabled) return
 
-        val dataSock = runCatching { dialSocket(serverHost, serverPort, 5_000) }.getOrNull() ?: return
+        val dataSock = runCatching { dialSocket(w, serverHost, serverPort, 5_000) }.getOrNull() ?: return
         try {
             val dataWire = FritWire.handshakeClient(dataSock, curPsk, CONNECT_TIMEOUT_MS)
             val localSock = try {
-                dialSocket(rule.localIP, rule.localPort, LOCAL_CONNECT_TIMEOUT_MS)
+                dialSocket(w, rule.localIP, rule.localPort, LOCAL_CONNECT_TIMEOUT_MS)
             } catch (e: IOException) {
                 runCatching {
                     dataWire.writeControl(JSONObject().apply {
@@ -491,7 +639,7 @@ object FritClientEngine {
                 })
 
                 entry.activeConns.incrementAndGet()
-                totalActive.incrementAndGet()
+                w.activeConns.incrementAndGet()
                 emitSnapshot()
 
                 FritRelay.bridge(
@@ -499,46 +647,44 @@ object FritClientEngine {
                     framed = dataWire,
                     onPlainToFramed = { n ->
                         entry.txBytes.addAndGet(n)
-                        totalTx.addAndGet(n)
+                        w.txBytes.addAndGet(n)
                     },
                     onFramedToPlain = { n ->
                         entry.rxBytes.addAndGet(n)
-                        totalRx.addAndGet(n)
+                        w.rxBytes.addAndGet(n)
                     },
                 )
             } finally {
                 entry.activeConns.decrementAndGet()
-                totalActive.decrementAndGet()
-                closeSocket(localSock)
+                w.activeConns.decrementAndGet()
+                closeSocket(w, localSock)
                 emitSnapshot()
             }
         } catch (_: Exception) {
             // 忽略单条数据连接异常
         } finally {
-            closeSocket(dataSock)
+            closeSocket(w, dataSock)
         }
     }
 
-    private fun dialSocket(host: String, port: Int, timeoutMs: Int): Socket {
+    private fun dialSocket(w: ServerWorker, host: String, port: Int, timeoutMs: Int): Socket {
         val socket = Socket()
         socket.tcpNoDelay = true
         socket.keepAlive = true
         socket.connect(InetSocketAddress(host, port), timeoutMs)
-        trackedSockets.add(socket)
+        w.trackedSockets.add(socket)
         return socket
     }
 
-    private fun closeSocket(socket: Socket) {
-        trackedSockets.remove(socket)
+    private fun closeSocket(w: ServerWorker, socket: Socket) {
+        w.trackedSockets.remove(socket)
         runCatching { socket.close() }
     }
 
-    private fun closeAllSockets() {
-        val copy = trackedSockets.toList()
-        trackedSockets.clear()
-        for (s in copy) {
-            runCatching { s.close() }
-        }
+    private fun drainWorkerSockets(w: ServerWorker): List<Socket> {
+        val copy = w.trackedSockets.toList()
+        w.trackedSockets.clear()
+        return copy
     }
 
     private fun ruleToJson(r: TunnelRule): JSONObject = JSONObject().apply {
@@ -552,8 +698,17 @@ object FritClientEngine {
 
     private fun persistLocked() {
         val s = storage ?: return
-        val rules = order.mapNotNull { entries[it]?.rule }
-        s.save(AppConfig(server = serverAddr, psk = psk, tunnels = rules))
+        val list = serverOrder.mapNotNull { id ->
+            val w = workers[id] ?: return@mapNotNull null
+            ServerConfig(
+                id = w.id,
+                server = w.serverAddr,
+                psk = w.psk,
+                enabled = w.enabled,
+                tunnels = w.tunnelOrder.mapNotNull { w.entries[it]?.rule },
+            )
+        }
+        s.save(AppConfig(servers = list))
     }
 
     fun refreshTrafficSnapshot() {
@@ -565,28 +720,53 @@ object FritClientEngine {
     }
 
     private fun emitLocked() {
-        val list = order.mapNotNull { id ->
-            val e = entries[id] ?: return@mapNotNull null
-            TunnelSnapshot(
-                rule = e.rule,
-                status = e.status,
-                error = e.error,
-                activeConns = e.activeConns.get(),
-                txBytes = e.txBytes.get(),
-                rxBytes = e.rxBytes.get(),
+        var connected = 0
+        var totalActive = 0L
+        var totalTx = 0L
+        var totalRx = 0L
+        val serverViews = serverOrder.mapNotNull { sid ->
+            val w = workers[sid] ?: return@mapNotNull null
+            if (w.state == ClientState.CONNECTED) connected++
+            val sActive = w.activeConns.get()
+            val sTx = w.txBytes.get()
+            val sRx = w.rxBytes.get()
+            totalActive += sActive
+            totalTx += sTx
+            totalRx += sRx
+            val tViews = w.tunnelOrder.mapNotNull { tid ->
+                val e = w.entries[tid] ?: return@mapNotNull null
+                TunnelSnapshot(
+                    rule = e.rule,
+                    status = e.status,
+                    error = e.error,
+                    activeConns = e.activeConns.get(),
+                    txBytes = e.txBytes.get(),
+                    rxBytes = e.rxBytes.get(),
+                )
+            }
+            ServerSnapshot(
+                id = w.id,
+                serverAddr = w.serverAddr,
+                hasPsk = w.psk.isNotBlank(),
+                enabled = w.enabled,
+                state = w.state,
+                sessionId = w.sessionId,
+                lastError = w.lastError,
+                connectedAtMs = w.connectedAtMs,
+                activeConns = sActive,
+                txBytes = sTx,
+                rxBytes = sRx,
+                tunnels = tViews,
             )
         }
         _snapshot.value = ClientSnapshot(
-            state = state,
-            serverAddr = serverAddr,
-            psk = psk,
-            sessionId = sessionId,
-            lastError = lastError,
-            connectedAtMs = connectedAtMs,
-            activeConns = totalActive.get(),
-            txBytes = totalTx.get(),
-            rxBytes = totalRx.get(),
-            tunnels = list,
+            running = running,
+            connectedServers = connected,
+            totalServers = serverViews.size,
+            activeConns = totalActive,
+            txBytes = totalTx,
+            rxBytes = totalRx,
+            servers = serverViews,
         )
     }
 }

@@ -112,7 +112,6 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/frit ./cmd/frit
 {
   "listen": "tcp://0.0.0.0:40000",
   "psk": "change-this-shared-secret",
-  "debug": false,
   "web": {
     "listen": "127.0.0.1:40001",
     "username": "admin",
@@ -123,23 +122,29 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/frit ./cmd/frit
 
 ### 客户端（`client.json`）
 
+支持在 `servers` 数组中同时配置多个服务端（兼容旧版顶层单 `server` 配置自动迁移）：
+
 ```json
 {
-  "server": "tcp://127.0.0.1:40000",
-  "psk": "change-this-shared-secret",
-  "debug": false,
   "web": {
     "listen": "127.0.0.1:40002",
     "username": "admin",
     "password": "change-this-password"
   },
-  "tunnels": [
+  "servers": [
     {
-      "localIP": "127.0.0.1",
-      "localPort": 8000,
-      "remoteIP": "0.0.0.0",
-      "remotePort": 8000,
-      "enabled": true
+      "server": "tcp://127.0.0.1:40000",
+      "psk": "change-this-shared-secret",
+      "enabled": true,
+      "tunnels": [
+        {
+          "localIP": "127.0.0.1",
+          "localPort": 8000,
+          "remoteIP": "0.0.0.0",
+          "remotePort": 8000,
+          "enabled": true
+        }
+      ]
     }
   ]
 }
@@ -163,10 +168,13 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/frit ./cmd/frit
 | `POST /api/auth/login` | 双端 | 账号密码登录，签发 HS256 JWT（24h 有效） |
 | `GET /api/auth/me` | 双端 | 校验当前 Token |
 | `GET /api/events` | 双端 | SSE 实时推送状态与流量快照 |
-| `GET /api/client/status` | 客户端 | 获取连接状态、会话 ID、流量与全部转发规则 |
-| `POST /api/client/tunnels` | 客户端 | 动态新增转发规则并持久化 |
-| `PATCH /api/client/tunnels/{id}` | 客户端 | 动态修改端口或启停规则并持久化 |
-| `DELETE /api/client/tunnels/{id}` | 客户端 | 动态删除转发规则并持久化 |
+| `GET /api/client/status` | 客户端 | 获取多服务端连接状态、会话 ID、流量与各服务端转发规则 |
+| `POST /api/client/servers` | 客户端 | 动态新增服务端连接并持久化 |
+| `PATCH /api/client/servers/{serverId}` | 客户端 | 动态修改服务端地址/PSK 或启停服务端并持久化 |
+| `DELETE /api/client/servers/{serverId}` | 客户端 | 动态删除服务端连接并持久化 |
+| `POST /api/client/servers/{serverId}/tunnels` | 客户端 | 在指定服务端下动态新增转发规则并持久化 |
+| `PATCH /api/client/servers/{serverId}/tunnels/{id}` | 客户端 | 在指定服务端下动态修改端口或启停规则并持久化 |
+| `DELETE /api/client/servers/{serverId}/tunnels/{id}` | 客户端 | 在指定服务端下动态删除转发规则并持久化 |
 | `GET /api/server/status` | 服务端 | 获取所有在线客户端会话、RTT、端口与流量 |
 | `DELETE /api/server/sessions/{id}` | 服务端 | 强制断开指定客户端会话 |
 

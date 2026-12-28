@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -65,12 +64,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import top.withme.frit.core.ClientState
 import top.withme.frit.core.FritClientEngine
+import top.withme.frit.core.ServerSnapshot
 import top.withme.frit.core.TunnelRule
 import top.withme.frit.core.TunnelSnapshot
 import top.withme.frit.core.TunnelStatus
-import kotlinx.coroutines.delay
+
+private data class TunnelDialogTarget(
+    val serverId: String,
+    val serverAddr: String,
+    val editing: TunnelRule? = null,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,21 +87,21 @@ fun FritScreen(
     onStopService: () -> Unit,
 ) {
     val snap by FritClientEngine.snapshot.collectAsStateWithLifecycle()
-    var showServerDialog by remember { mutableStateOf(false) }
-    var editingTunnel by remember { mutableStateOf<TunnelRule?>(null) }
-    var showAddDialog by remember { mutableStateOf(false) }
+    var showAddServerDialog by remember { mutableStateOf(false) }
+    var editingServer by remember { mutableStateOf<ServerSnapshot?>(null) }
+    var tunnelDialogTarget by remember { mutableStateOf<TunnelDialogTarget?>(null) }
     var bannerError by remember { mutableStateOf("") }
 
     // 定期刷新活跃流量数字
-    LaunchedEffect(snap.state) {
-        while (snap.state == ClientState.CONNECTED) {
+    LaunchedEffect(snap.running) {
+        while (snap.running) {
             delay(2_000)
             FritClientEngine.refreshTrafficSnapshot()
         }
     }
 
-    val isRunning = snap.state != ClientState.STOPPED
-    val listeningCount = snap.tunnels.count { it.status == TunnelStatus.LISTENING }
+    val totalTunnels = snap.servers.sumOf { it.tunnels.size }
+    val listeningCount = snap.servers.sumOf { srv -> srv.tunnels.count { it.status == TunnelStatus.LISTENING } }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -128,7 +134,22 @@ fun FritScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Spacer(Modifier.width(10.dp))
-                            StateBadge(snap.state, darkTheme)
+                            if (snap.running) {
+                                val allConnected = snap.connectedServers > 0
+                                StatusPill(
+                                    label = "已连 ${snap.connectedServers}/${snap.totalServers}",
+                                    bg = if (allConnected) FritEmerald.copy(alpha = 0.14f)
+                                    else (if (darkTheme) FritAmberDark else FritAmber).copy(alpha = 0.14f),
+                                    fg = if (allConnected) FritEmerald
+                                    else (if (darkTheme) FritAmberDark else FritAmber),
+                                )
+                            } else {
+                                StatusPill(
+                                    label = "已停止",
+                                    bg = MaterialTheme.colorScheme.surfaceVariant,
+                                    fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     },
                     actions = {
@@ -143,7 +164,7 @@ fun FritScreen(
                         Button(
                             onClick = {
                                 bannerError = ""
-                                if (isRunning) {
+                                if (snap.running) {
                                     onStopService()
                                 } else {
                                     val check = FritClientEngine.start()
@@ -151,24 +172,26 @@ fun FritScreen(
                                         onStartService()
                                     } else {
                                         bannerError = check.exceptionOrNull()?.message ?: "启动失败"
-                                        showServerDialog = true
+                                        if (snap.servers.isEmpty()) {
+                                            showAddServerDialog = true
+                                        }
                                     }
                                 }
                             },
                             shape = CircleShape,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isRunning) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primary,
-                                contentColor = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimary,
+                                containerColor = if (snap.running) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primary,
+                                contentColor = if (snap.running) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimary,
                             ),
                         ) {
                             Icon(
-                                imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                imageVector = if (snap.running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text(if (isRunning) "停止" else "启动", fontSize = 13.sp)
+                            Text(if (snap.running) "停止" else "启动", fontSize = 13.sp)
                         }
                         Spacer(Modifier.width(12.dp))
                     },
@@ -184,21 +207,10 @@ fun FritScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            val errText = bannerError.ifBlank { snap.lastError }
-            if (errText.isNotBlank()) {
+            if (bannerError.isNotBlank()) {
                 item {
-                    ErrorBanner(errText, darkTheme)
+                    ErrorBanner(bannerError, darkTheme)
                 }
-            }
-
-            // 服务端配置卡片
-            item {
-                ServerConfigCard(
-                    serverAddr = snap.serverAddr,
-                    hasPsk = snap.psk.isNotBlank(),
-                    sessionId = snap.sessionId,
-                    onEdit = { showServerDialog = true },
-                )
             }
 
             // KPI 指标行
@@ -209,13 +221,13 @@ fun FritScreen(
                 ) {
                     KpiCard(
                         modifier = Modifier.weight(1f),
-                        label = "转发规则",
-                        value = "$listeningCount / ${snap.tunnels.size}",
+                        label = "服务端",
+                        value = "${snap.connectedServers} / ${snap.totalServers}",
                     )
                     KpiCard(
                         modifier = Modifier.weight(1f),
-                        label = "活跃连接",
-                        value = "${snap.activeConns}",
+                        label = "转发规则",
+                        value = "$listeningCount / $totalTunnels",
                     )
                     KpiCard(
                         modifier = Modifier.weight(1.3f),
@@ -226,7 +238,7 @@ fun FritScreen(
                 }
             }
 
-            // 规则列表标题栏
+            // 服务端列表标题栏
             item {
                 Row(
                     modifier = Modifier
@@ -236,23 +248,23 @@ fun FritScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "动态转发规则",
+                        text = "服务端与转发规则",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Button(
-                        onClick = { showAddDialog = true },
+                        onClick = { showAddServerDialog = true },
                         shape = CircleShape,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("添加转发", fontSize = 13.sp)
+                        Text("添加服务端", fontSize = 13.sp)
                     }
                 }
             }
 
-            if (snap.tunnels.isEmpty()) {
+            if (snap.servers.isEmpty()) {
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -267,7 +279,7 @@ fun FritScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "暂无转发规则，点击右上角「添加转发」立即配置",
+                                text = "暂未配置服务端，点击右上角「添加服务端」开始配置",
                                 fontSize = 13.5.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -275,53 +287,86 @@ fun FritScreen(
                     }
                 }
             } else {
-                items(snap.tunnels, key = { it.rule.id }) { item ->
-                    TunnelCard(
-                        item = item,
+                items(snap.servers, key = { it.id }) { srv ->
+                    ServerPanelCard(
+                        srv = srv,
                         darkTheme = darkTheme,
-                        onToggle = { enabled ->
+                        onToggleServer = { enabled ->
                             bannerError = ""
-                            FritClientEngine.updateTunnel(item.rule.id, enabled = enabled)
+                            FritClientEngine.updateServer(srv.id, enabled = enabled)
                                 .onFailure { bannerError = it.message ?: "操作失败" }
                         },
-                        onEdit = { editingTunnel = item.rule },
-                        onDelete = { FritClientEngine.removeTunnel(item.rule.id) },
+                        onEditServer = { editingServer = srv },
+                        onDeleteServer = { FritClientEngine.removeServer(srv.id) },
+                        onAddTunnel = {
+                            tunnelDialogTarget = TunnelDialogTarget(
+                                serverId = srv.id,
+                                serverAddr = srv.serverAddr,
+                                editing = null,
+                            )
+                        },
+                        onToggleTunnel = { tunnelId, enabled ->
+                            bannerError = ""
+                            FritClientEngine.updateTunnel(srv.id, tunnelId, enabled = enabled)
+                                .onFailure { bannerError = it.message ?: "操作失败" }
+                        },
+                        onEditTunnel = { rule ->
+                            tunnelDialogTarget = TunnelDialogTarget(
+                                serverId = srv.id,
+                                serverAddr = srv.serverAddr,
+                                editing = rule,
+                            )
+                        },
+                        onDeleteTunnel = { tunnelId ->
+                            FritClientEngine.removeTunnel(srv.id, tunnelId)
+                        },
                     )
                 }
             }
         }
     }
 
-    if (showServerDialog) {
-        ServerConfigDialog(
-            initialServer = snap.serverAddr,
-            initialPsk = snap.psk,
-            onDismiss = { showServerDialog = false },
-            onSave = { server, psk ->
-                val res = FritClientEngine.updateServerConfig(server, psk)
+    if (showAddServerDialog || editingServer != null) {
+        val current = editingServer
+        ServerEditDialog(
+            initial = current,
+            onDismiss = {
+                showAddServerDialog = false
+                editingServer = null
+            },
+            onSave = { serverAddr, psk ->
+                val res = if (current == null) {
+                    FritClientEngine.addServer(serverAddr, psk, enabled = true)
+                } else {
+                    FritClientEngine.updateServer(
+                        serverId = current.id,
+                        serverAddr = serverAddr,
+                        psk = psk,
+                    )
+                }
                 if (res.isSuccess) {
                     bannerError = ""
-                    showServerDialog = false
+                    showAddServerDialog = false
+                    editingServer = null
                 }
                 res
             },
         )
     }
 
-    if (showAddDialog || editingTunnel != null) {
-        val current = editingTunnel
+    val tTarget = tunnelDialogTarget
+    if (tTarget != null) {
         TunnelEditDialog(
-            initial = current,
-            onDismiss = {
-                showAddDialog = false
-                editingTunnel = null
-            },
+            serverAddr = tTarget.serverAddr,
+            initial = tTarget.editing,
+            onDismiss = { tunnelDialogTarget = null },
             onSave = { lip, lport, rip, rport ->
-                val res = if (current == null) {
-                    FritClientEngine.addTunnel(lip, lport, rip, rport)
+                val res = if (tTarget.editing == null) {
+                    FritClientEngine.addTunnel(tTarget.serverId, lip, lport, rip, rport)
                 } else {
                     FritClientEngine.updateTunnel(
-                        id = current.id,
+                        serverId = tTarget.serverId,
+                        id = tTarget.editing.id,
                         localIP = lip,
                         localPort = lport,
                         remoteIP = rip,
@@ -330,8 +375,7 @@ fun FritScreen(
                 }
                 if (res.isSuccess) {
                     bannerError = ""
-                    showAddDialog = false
-                    editingTunnel = null
+                    tunnelDialogTarget = null
                 }
                 res
             },
@@ -340,11 +384,16 @@ fun FritScreen(
 }
 
 @Composable
-private fun ServerConfigCard(
-    serverAddr: String,
-    hasPsk: Boolean,
-    sessionId: String,
-    onEdit: () -> Unit,
+private fun ServerPanelCard(
+    srv: ServerSnapshot,
+    darkTheme: Boolean,
+    onToggleServer: (Boolean) -> Unit,
+    onEditServer: () -> Unit,
+    onDeleteServer: () -> Unit,
+    onAddTunnel: () -> Unit,
+    onToggleTunnel: (String, Boolean) -> Unit,
+    onEditTunnel: (TunnelRule) -> Unit,
+    onDeleteTunnel: (String) -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -352,47 +401,269 @@ private fun ServerConfigCard(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            // 服务端头部：地址、状态、总开关
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp),
+                ) {
+                    Text(
+                        text = srv.serverAddr,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StateBadge(srv.state, darkTheme)
+                        if (srv.sessionId.isNotBlank()) {
+                            Text(
+                                text = srv.sessionId,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Switch(
+                    checked = srv.enabled,
+                    onCheckedChange = onToggleServer,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = FritEmerald,
+                    ),
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // 服务端流量与操作按钮栏
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "连接 ${srv.activeConns} · ↑${formatBytes(srv.txBytes)} ↓${formatBytes(srv.rxBytes)}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = onAddTunnel,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("转发", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(onClick = onEditServer, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "编辑服务端",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                    IconButton(onClick = onDeleteServer, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "删除服务端",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+            }
+
+            if (srv.lastError.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                ErrorBanner(srv.lastError, darkTheme)
+            }
+
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+            if (srv.tunnels.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 14.dp, bottom = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "该服务端暂无转发规则，点击「+ 转发」添加",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    srv.tunnels.forEachIndexed { idx, item ->
+                        if (idx > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                        }
+                        TunnelItemRow(
+                            item = item,
+                            darkTheme = darkTheme,
+                            onToggle = { enabled -> onToggleTunnel(item.rule.id, enabled) },
+                            onEdit = { onEditTunnel(item.rule) },
+                            onDelete = { onDeleteTunnel(item.rule.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TunnelItemRow(
+    item: TunnelSnapshot,
+    darkTheme: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val rule = item.rule
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "本地",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${rule.localIP}:${rule.localPort}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "远端",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${rule.remoteIP}:${rule.remotePort}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = FritEmerald,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Switch(
+                checked = rule.enabled,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = FritEmerald,
+                ),
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TunnelStatusBadge(item.status, darkTheme)
+                Spacer(Modifier.width(10.dp))
                 Text(
-                    text = "服务端配置",
+                    text = "连接 ${item.activeConns} · ↑${formatBytes(item.txBytes)} ↓${formatBytes(item.rxBytes)}",
                     fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = serverAddr,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = buildString {
-                        append(if (hasPsk) "PSK 已配置" else "未配置 PSK")
-                        if (sessionId.isNotBlank()) append(" · $sessionId")
-                    },
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = if (sessionId.isNotBlank()) FontFamily.Monospace else FontFamily.Default,
-                )
             }
-            OutlinedButton(
-                onClick = onEdit,
-                shape = CircleShape,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            ) {
-                Text("配置", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+            Row {
+                IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "编辑",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "删除",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
             }
+        }
+
+        if (item.error.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = item.error,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
         }
     }
 }
@@ -430,143 +701,12 @@ private fun KpiCard(
 }
 
 @Composable
-private fun TunnelCard(
-    item: TunnelSnapshot,
-    darkTheme: Boolean,
-    onToggle: (Boolean) -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val rule = item.rule
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "本地",
-                            fontSize = 11.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = "${rule.localIP}:${rule.localPort}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "远端",
-                            fontSize = 11.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = "${rule.remoteIP}:${rule.remotePort}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = FritEmerald,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Switch(
-                    checked = rule.enabled,
-                    onCheckedChange = onToggle,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = FritEmerald,
-                    ),
-                )
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TunnelStatusBadge(item.status, darkTheme)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "连接 ${item.activeConns} · ↑${formatBytes(item.txBytes)} ↓${formatBytes(item.rxBytes)}",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Row {
-                    IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = "编辑",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "删除",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-
-            if (item.error.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = item.error,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun StateBadge(state: ClientState, darkTheme: Boolean) {
     val (bg, fg) = when (state) {
         ClientState.CONNECTED -> FritEmerald.copy(alpha = 0.14f) to FritEmerald
         ClientState.AUTH_FAILED -> (if (darkTheme) FritDangerDark else FritDanger).let { it.copy(alpha = 0.14f) to it }
         ClientState.CONNECTING, ClientState.RECONNECTING -> (if (darkTheme) FritAmberDark else FritAmber).let { it.copy(alpha = 0.14f) to it }
-        ClientState.STOPPED -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+        ClientState.STOPPED, ClientState.DISABLED -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
     }
     StatusPill(state.label, bg, fg)
 }
@@ -621,21 +761,26 @@ private fun ErrorBanner(message: String, darkTheme: Boolean) {
 }
 
 @Composable
-private fun ServerConfigDialog(
-    initialServer: String,
-    initialPsk: String,
+private fun ServerEditDialog(
+    initial: ServerSnapshot?,
     onDismiss: () -> Unit,
     onSave: (String, String) -> Result<Unit>,
 ) {
-    var server by remember { mutableStateOf(initialServer) }
-    var psk by remember { mutableStateOf(initialPsk) }
+    var server by remember { mutableStateOf(initial?.serverAddr ?: "tcp://") }
+    var psk by remember { mutableStateOf("") }
     var err by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(20.dp),
         containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("服务端配置", fontWeight = FontWeight.SemiBold, fontSize = 17.sp) },
+        title = {
+            Text(
+                if (initial == null) "添加服务端" else "编辑服务端",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp,
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (err.isNotBlank()) {
@@ -654,6 +799,9 @@ private fun ServerConfigDialog(
                     value = psk,
                     onValueChange = { psk = it },
                     label = { Text("共享密钥 (PSK)") },
+                    placeholder = {
+                        Text(if (initial != null) "留空保持原 PSK 不变" else "输入服务端 PSK")
+                    },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
@@ -682,6 +830,7 @@ private fun ServerConfigDialog(
 
 @Composable
 private fun TunnelEditDialog(
+    serverAddr: String,
     initial: TunnelRule?,
     onDismiss: () -> Unit,
     onSave: (String, Int, String, Int) -> Result<Unit>,
@@ -697,11 +846,22 @@ private fun TunnelEditDialog(
         shape = RoundedCornerShape(20.dp),
         containerColor = MaterialTheme.colorScheme.surface,
         title = {
-            Text(
-                if (initial == null) "添加转发规则" else "编辑转发规则",
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 17.sp,
-            )
+            Column {
+                Text(
+                    if (initial == null) "添加转发规则" else "编辑转发规则",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = serverAddr,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -1,7 +1,6 @@
 {
   "listen": "tcp://0.0.0.0:40000",
   "psk": "change-this-shared-secret",
-  "debug": false,
   "web": {
     "listen": "127.0.0.1:40001",
     "username": "admin",

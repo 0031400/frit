@@ -33,7 +33,6 @@ func TestLoadServerAutoPersistsJWTSecret(t *testing.T) {
 		t.Fatalf("expected 64-char hex jwtSecret, got %q", cfg1.Web.JWTSecret)
 	}
 
-	// Verify it was written back to disk.
 	var onDisk map[string]any
 	rawBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -47,7 +46,6 @@ func TestLoadServerAutoPersistsJWTSecret(t *testing.T) {
 		t.Fatalf("disk jwtSecret mismatch: got %q, want %q", got, cfg1.Web.JWTSecret)
 	}
 
-	// Reloading must keep the exact same secret.
 	cfg2, err := LoadServer(path)
 	if err != nil {
 		t.Fatalf("LoadServer #2: %v", err)
@@ -57,25 +55,36 @@ func TestLoadServerAutoPersistsJWTSecret(t *testing.T) {
 	}
 }
 
-func TestLoadClientAutoPersistsJWTSecret(t *testing.T) {
+func TestLoadClientMultiServerAndJWTSecret(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "client.json")
 
 	initial := `{
-  "server": "tcp://127.0.0.1:40000",
-  "psk": "secret",
   "web": {
     "listen": "127.0.0.1:40002",
     "username": "admin",
     "password": "change-me"
   },
-  "tunnels": [
+  "servers": [
     {
-      "localIP": "127.0.0.1",
-      "localPort": 8080,
-      "remoteIP": "0.0.0.0",
-      "remotePort": 9090,
-      "enabled": true
+      "server": "tcp://127.0.0.1:40000",
+      "psk": "secret-a",
+      "enabled": true,
+      "tunnels": [
+        {
+          "localIP": "127.0.0.1",
+          "localPort": 8080,
+          "remoteIP": "0.0.0.0",
+          "remotePort": 9090,
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "server": "tcp://127.0.0.1:40010",
+      "psk": "secret-b",
+      "enabled": false,
+      "tunnels": []
     }
   ]
 }
@@ -91,6 +100,12 @@ func TestLoadClientAutoPersistsJWTSecret(t *testing.T) {
 	if len(cfg1.Web.JWTSecret) != 64 {
 		t.Fatalf("expected 64-char hex jwtSecret, got %q", cfg1.Web.JWTSecret)
 	}
+	if len(cfg1.Servers) != 2 {
+		t.Fatalf("expected 2 servers, got %d", len(cfg1.Servers))
+	}
+	if !cfg1.Servers[0].Enabled || cfg1.Servers[1].Enabled {
+		t.Fatalf("unexpected enabled flags: %+v", cfg1.Servers)
+	}
 
 	cfg2, err := LoadClient(path)
 	if err != nil {
@@ -98,6 +113,37 @@ func TestLoadClientAutoPersistsJWTSecret(t *testing.T) {
 	}
 	if cfg2.Web.JWTSecret != cfg1.Web.JWTSecret {
 		t.Fatalf("jwtSecret changed across reload: %q vs %q", cfg1.Web.JWTSecret, cfg2.Web.JWTSecret)
+	}
+}
+
+func TestLoadClientLegacySingleServerFallback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.json")
+
+	legacy := `{
+  "server": "tcp://127.0.0.1:40000",
+  "psk": "legacy-secret",
+  "tunnels": [
+    {
+      "localIP": "127.0.0.1",
+      "localPort": 8000,
+      "remoteIP": "0.0.0.0",
+      "remotePort": 8080,
+      "enabled": true
+    }
+  ]
+}
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy.json: %v", err)
+	}
+
+	cfg, err := LoadClient(path)
+	if err != nil {
+		t.Fatalf("LoadClient legacy: %v", err)
+	}
+	if len(cfg.Servers) != 1 || cfg.Servers[0].Server != "tcp://127.0.0.1:40000" || len(cfg.Servers[0].Tunnels) != 1 {
+		t.Fatalf("unexpected migrated config: %+v", cfg.Servers)
 	}
 }
 

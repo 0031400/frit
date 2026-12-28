@@ -31,30 +31,33 @@ type Server struct {
 	Path   string // source JSON file path for atomic persistence
 	Listen string
 	PSK    string
-	Debug  bool
 	Web    *Web
 
 	Host string
 	Port int
 }
 
-// Client is the validated configuration of a client instance.
-type Client struct {
-	Path    string // source JSON file path for atomic persistence
-	Server  string
-	PSK     string
-	Debug   bool
-	Web     *Web
-	Tunnels []protocol.TunnelSpec
-
+// ClientServer is one validated remote server target inside a client config.
+type ClientServer struct {
+	ID         string // runtime-only "srv_xxxxxxxx"
+	Server     string
+	PSK        string
+	Enabled    bool
+	Tunnels    []protocol.TunnelSpec
 	ServerHost string
 	ServerPort int
+}
+
+// Client is the validated configuration of a multi-server client instance.
+type Client struct {
+	Path    string // source JSON file path for atomic persistence
+	Web     *Web
+	Servers []ClientServer
 }
 
 type rawServer struct {
 	Listen string `json:"listen"`
 	PSK    string `json:"psk"`
-	Debug  bool   `json:"debug"`
 	Web    *Web   `json:"web,omitempty"`
 }
 
@@ -66,15 +69,31 @@ type rawTunnel struct {
 	Enabled    *bool  `json:"enabled,omitempty"`
 }
 
-type rawClient struct {
+type rawClientServer struct {
 	Server  string      `json:"server"`
 	PSK     string      `json:"psk"`
-	Debug   bool        `json:"debug"`
-	Web     *Web        `json:"web,omitempty"`
+	Enabled *bool       `json:"enabled,omitempty"`
 	Tunnels []rawTunnel `json:"tunnels"`
 }
 
-// NewTunnelID generates a random tunnel identifier like "tun_a1b2c3d4".
+type rawClient struct {
+	Web     *Web              `json:"web,omitempty"`
+	Servers []rawClientServer `json:"servers"`
+
+	// Legacy single-server fields (accepted on load, never persisted on save).
+	Server  string      `json:"server,omitempty"`
+	PSK     string      `json:"psk,omitempty"`
+	Tunnels []rawTunnel `json:"tunnels,omitempty"`
+}
+
+// NewServerID generates a runtime-only server identifier like "srv_a1b2c3d4".
+func NewServerID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return "srv_" + hex.EncodeToString(b[:])
+}
+
+// NewTunnelID generates a runtime-only tunnel identifier like "tun_a1b2c3d4".
 func NewTunnelID() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
@@ -93,6 +112,26 @@ func NewJWTSecret() (string, error) {
 // ValidPort reports whether port is in the valid TCP range 1..65535.
 func ValidPort(port int) bool { return port > 0 && port <= 65535 }
 
+// ParseTCPURL parses and validates a "tcp://host:port" address.
+func ParseTCPURL(raw string) (string, int, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid address %q: %w", raw, err)
+	}
+	if u.Scheme != "tcp" {
+		return "", 0, fmt.Errorf("only tcp scheme is supported, got %q", raw)
+	}
+	host, portText := u.Hostname(), u.Port()
+	if host == "" || portText == "" {
+		return "", 0, fmt.Errorf("invalid address (need host and port): %q", raw)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || !ValidPort(port) {
+		return "", 0, fmt.Errorf("invalid port in address: %q", raw)
+	}
+	return host, port, nil
+}
+
 // LoadServer reads and validates a server JSON config file.
 // If web UI is enabled and web.jwtSecret is empty, a random secret is generated
 // and atomically written back to the config file so browser sessions survive restarts.
@@ -107,7 +146,7 @@ func LoadServer(path string) (*Server, error) {
 	if raw.PSK == "" {
 		return nil, errors.New("server config: 'psk' is required")
 	}
-	host, port, err := parseTCPURL(raw.Listen)
+	host, port, err := ParseTCPURL(raw.Listen)
 	if err != nil {
 		return nil, fmt.Errorf("server config: %w", err)
 	}
@@ -127,7 +166,6 @@ func LoadServer(path string) (*Server, error) {
 		Path:   path,
 		Listen: raw.Listen,
 		PSK:    raw.PSK,
-		Debug:  raw.Debug,
 		Web:    raw.Web,
 		Host:   host,
 		Port:   port,
@@ -135,96 +173,135 @@ func LoadServer(path string) (*Server, error) {
 }
 
 // LoadClient reads and validates a client JSON config file.
-// If web UI is enabled and web.jwtSecret is empty, a random secret is generated
-// and atomically written back to the config file so browser sessions survive restarts.
+// Supports both the multi-server "servers" format and legacy single-server
+// ("server" + "psk" + "tunnels") files. If web UI is enabled and web.jwtSecret
+// is empty, a random secret is generated and atomically written back to disk.
 func LoadClient(path string) (*Client, error) {
 	var raw rawClient
 	if err := readJSON(path, &raw); err != nil {
 		return nil, err
 	}
-	if raw.Server == "" {
-		return nil, errors.New("client config: 'server' is required")
-	}
-	if raw.PSK == "" {
-		return nil, errors.New("client config: 'psk' is required")
-	}
-	host, port, err := parseTCPURL(raw.Server)
-	if err != nil {
-		return nil, fmt.Errorf("client config: %w", err)
-	}
 	if err := validateWeb(raw.Web); err != nil {
 		return nil, fmt.Errorf("client config: %w", err)
 	}
 
-	tunnels := make([]protocol.TunnelSpec, 0, len(raw.Tunnels))
-	for i, rt := range raw.Tunnels {
-		t := protocol.TunnelSpec{
-			ID:         NewTunnelID(),
-			LocalIP:    strings.TrimSpace(rt.LocalIP),
-			LocalPort:  rt.LocalPort,
-			RemoteIP:   strings.TrimSpace(rt.RemoteIP),
-			RemotePort: rt.RemotePort,
-			Enabled:    true,
-		}
-		if rt.Enabled != nil {
-			t.Enabled = *rt.Enabled
-		}
-		if t.LocalIP == "" {
-			t.LocalIP = "127.0.0.1"
-		}
-		if t.RemoteIP == "" {
-			t.RemoteIP = "0.0.0.0"
-		}
-		if !ValidPort(t.LocalPort) || !ValidPort(t.RemotePort) {
-			return nil, fmt.Errorf("client config: tunnel #%d has an invalid port", i+1)
-		}
-		tunnels = append(tunnels, t)
+	rawServers := raw.Servers
+	if len(rawServers) == 0 && (raw.Server != "" || raw.PSK != "" || len(raw.Tunnels) > 0) {
+		en := true
+		rawServers = []rawClientServer{{
+			Server:  raw.Server,
+			PSK:     raw.PSK,
+			Enabled: &en,
+			Tunnels: raw.Tunnels,
+		}}
 	}
 
-	generated, err := ensureWebJWTSecret(raw.Web)
+	servers := make([]ClientServer, 0, len(rawServers))
+	for si, rs := range rawServers {
+		serverAddr := strings.TrimSpace(rs.Server)
+		if serverAddr == "" {
+			return nil, fmt.Errorf("client config: server #%d 'server' is required", si+1)
+		}
+		if rs.PSK == "" {
+			return nil, fmt.Errorf("client config: server #%d 'psk' is required", si+1)
+		}
+		host, port, err := ParseTCPURL(serverAddr)
+		if err != nil {
+			return nil, fmt.Errorf("client config: server #%d: %w", si+1, err)
+		}
+		enabled := true
+		if rs.Enabled != nil {
+			enabled = *rs.Enabled
+		}
+
+		tunnels := make([]protocol.TunnelSpec, 0, len(rs.Tunnels))
+		for ti, rt := range rs.Tunnels {
+			t := protocol.TunnelSpec{
+				ID:         NewTunnelID(),
+				LocalIP:    strings.TrimSpace(rt.LocalIP),
+				LocalPort:  rt.LocalPort,
+				RemoteIP:   strings.TrimSpace(rt.RemoteIP),
+				RemotePort: rt.RemotePort,
+				Enabled:    true,
+			}
+			if rt.Enabled != nil {
+				t.Enabled = *rt.Enabled
+			}
+			if t.LocalIP == "" {
+				t.LocalIP = "127.0.0.1"
+			}
+			if t.RemoteIP == "" {
+				t.RemoteIP = "0.0.0.0"
+			}
+			if !ValidPort(t.LocalPort) || !ValidPort(t.RemotePort) {
+				return nil, fmt.Errorf("client config: server #%d tunnel #%d has an invalid port", si+1, ti+1)
+			}
+			tunnels = append(tunnels, t)
+		}
+
+		servers = append(servers, ClientServer{
+			ID:         NewServerID(),
+			Server:     serverAddr,
+			PSK:        rs.PSK,
+			Enabled:    enabled,
+			Tunnels:    tunnels,
+			ServerHost: host,
+			ServerPort: port,
+		})
+	}
+
+	cfg := &Client{
+		Path:    path,
+		Web:     raw.Web,
+		Servers: servers,
+	}
+
+	generated, err := ensureWebJWTSecret(cfg.Web)
 	if err != nil {
 		return nil, fmt.Errorf("client config: %w", err)
 	}
 	if generated {
-		if err := writeJSONAtomic(path, raw); err != nil {
+		if err := SaveClient(*cfg, cfg.Servers); err != nil {
 			return nil, fmt.Errorf("client config: persist jwtSecret: %w", err)
 		}
 	}
 
-	return &Client{
-		Path:       path,
-		Server:     raw.Server,
-		PSK:        raw.PSK,
-		Debug:      raw.Debug,
-		Web:        raw.Web,
-		Tunnels:    tunnels,
-		ServerHost: host,
-		ServerPort: port,
-	}, nil
+	return cfg, nil
 }
 
-// SaveClientTunnels atomically updates the client's JSON file on disk.
-func SaveClientTunnels(cfg Client, tunnels []protocol.TunnelSpec) error {
+// SaveClient atomically updates the client's JSON file on disk using the
+// multi-server "servers" format (without persisting runtime IDs).
+func SaveClient(cfg Client, servers []ClientServer) error {
 	if cfg.Path == "" {
 		return nil
 	}
-	rawTunnels := make([]rawTunnel, 0, len(tunnels))
-	for _, t := range tunnels {
-		en := t.Enabled
-		rawTunnels = append(rawTunnels, rawTunnel{
-			LocalIP:    t.LocalIP,
-			LocalPort:  t.LocalPort,
-			RemoteIP:   t.RemoteIP,
-			RemotePort: t.RemotePort,
-			Enabled:    &en,
+	rawServers := make([]rawClientServer, 0, len(servers))
+	for _, s := range servers {
+		srvEn := s.Enabled
+		rawTunnels := make([]rawTunnel, 0, len(s.Tunnels))
+		for _, t := range s.Tunnels {
+			tunEn := t.Enabled
+			rawTunnels = append(rawTunnels, rawTunnel{
+				LocalIP:    t.LocalIP,
+				LocalPort:  t.LocalPort,
+				RemoteIP:   t.RemoteIP,
+				RemotePort: t.RemotePort,
+				Enabled:    &tunEn,
+			})
+		}
+		rawServers = append(rawServers, rawClientServer{
+			Server:  s.Server,
+			PSK:     s.PSK,
+			Enabled: &srvEn,
+			Tunnels: rawTunnels,
 		})
 	}
-	out := rawClient{
-		Server:  cfg.Server,
-		PSK:     cfg.PSK,
-		Debug:   cfg.Debug,
+	out := struct {
+		Web     *Web              `json:"web,omitempty"`
+		Servers []rawClientServer `json:"servers"`
+	}{
 		Web:     cfg.Web,
-		Tunnels: rawTunnels,
+		Servers: rawServers,
 	}
 	return writeJSONAtomic(cfg.Path, out)
 }
@@ -294,23 +371,4 @@ func readJSON(path string, out any) error {
 		return fmt.Errorf("invalid json in %s: %w", path, err)
 	}
 	return nil
-}
-
-func parseTCPURL(raw string) (string, int, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", 0, fmt.Errorf("invalid address %q: %w", raw, err)
-	}
-	if u.Scheme != "tcp" {
-		return "", 0, fmt.Errorf("only tcp scheme is supported, got %q", raw)
-	}
-	host, portText := u.Hostname(), u.Port()
-	if host == "" || portText == "" {
-		return "", 0, fmt.Errorf("invalid address (need host and port): %q", raw)
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || !ValidPort(port) {
-		return "", 0, fmt.Errorf("invalid port in address: %q", raw)
-	}
-	return host, port, nil
 }

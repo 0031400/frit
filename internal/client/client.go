@@ -1,5 +1,5 @@
-// Package client implements the internal-side frit client with dynamic
-// tunnel management, exponential-backoff reconnect, and live telemetry.
+// Package client implements the internal-side frit multi-server client with
+// dynamic server/tunnel management, exponential-backoff reconnect, and live telemetry.
 package client
 
 import (
@@ -49,11 +49,13 @@ type TunnelView struct {
 	RxBytes     int64  `json:"rxBytes"`
 }
 
-// StatusSnapshot is the full client status returned by the Web API and SSE.
-type StatusSnapshot struct {
-	Mode        string       `json:"mode"`
+// ServerView is the live view of one remote server connection and its tunnels.
+type ServerView struct {
+	ID          string       `json:"id"`
 	ServerAddr  string       `json:"serverAddr"`
-	State       string       `json:"state"` // connecting | connected | reconnecting | auth_failed
+	HasPSK      bool         `json:"hasPsk"`
+	Enabled     bool         `json:"enabled"`
+	State       string       `json:"state"` // connecting | connected | reconnecting | auth_failed | disabled
 	LastError   string       `json:"lastError,omitempty"`
 	SessionID   string       `json:"sessionId,omitempty"`
 	ConnectedAt *time.Time   `json:"connectedAt,omitempty"`
@@ -63,7 +65,25 @@ type StatusSnapshot struct {
 	Tunnels     []TunnelView `json:"tunnels"`
 }
 
-// TunnelInput represents a create/update request from the Web API.
+// StatusSnapshot is the full multi-server client status returned by the Web API and SSE.
+type StatusSnapshot struct {
+	Mode             string       `json:"mode"`
+	ConnectedServers int          `json:"connectedServers"`
+	TotalServers     int          `json:"totalServers"`
+	ActiveConns      int64        `json:"activeConns"`
+	TxBytes          int64        `json:"txBytes"`
+	RxBytes          int64        `json:"rxBytes"`
+	Servers          []ServerView `json:"servers"`
+}
+
+// ServerInput represents a create/update server request from the Web API.
+type ServerInput struct {
+	Server  string `json:"server"`
+	PSK     string `json:"psk"`
+	Enabled *bool  `json:"enabled,omitempty"`
+}
+
+// TunnelInput represents a create/update tunnel request from the Web API.
 type TunnelInput struct {
 	LocalIP    string `json:"localIP"`
 	LocalPort  int    `json:"localPort"`
@@ -140,12 +160,341 @@ func (a *activeControl) markClosed() {
 	a.mu.Unlock()
 }
 
-// Client is a frit client instance.
+// Client manages concurrent connections to zero or more frit servers.
 type Client struct {
 	cfg config.Client
 	log *slog.Logger
 
+	mu      sync.Mutex
+	runCtx  context.Context
+	order   []string
+	workers map[string]*serverWorker
+
+	subMu sync.Mutex
+	subs  map[chan struct{}]struct{}
+}
+
+// New builds a multi-server client from validated configuration.
+func New(cfg config.Client, logger *slog.Logger) *Client {
+	c := &Client{
+		cfg:     cfg,
+		log:     logger.With("component", "client"),
+		order:   make([]string, 0, len(cfg.Servers)),
+		workers: make(map[string]*serverWorker, len(cfg.Servers)),
+		subs:    make(map[chan struct{}]struct{}),
+	}
+	for _, sc := range cfg.Servers {
+		if sc.ID == "" {
+			sc.ID = config.NewServerID()
+		}
+		w := newServerWorker(sc, c.log, c.notify)
+		c.order = append(c.order, sc.ID)
+		c.workers[sc.ID] = w
+	}
+	return c
+}
+
+// Run keeps all enabled server workers connected until ctx is cancelled.
+func (c *Client) Run(ctx context.Context) error {
+	c.mu.Lock()
+	c.runCtx = ctx
+	initial := make([]*serverWorker, 0, len(c.order))
+	for _, id := range c.order {
+		if w := c.workers[id]; w != nil {
+			initial = append(initial, w)
+		}
+	}
+	c.mu.Unlock()
+
+	for _, w := range initial {
+		if w.isEnabled() {
+			w.start(ctx)
+		}
+	}
+
+	<-ctx.Done()
+
+	c.mu.Lock()
+	c.runCtx = nil
+	all := make([]*serverWorker, 0, len(c.order))
+	for _, id := range c.order {
+		if w := c.workers[id]; w != nil {
+			all = append(all, w)
+		}
+	}
+	c.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, w := range all {
+		wg.Add(1)
+		go func(worker *serverWorker) {
+			defer wg.Done()
+			worker.stop()
+		}(w)
+	}
+	wg.Wait()
+	c.log.Info("client stopped")
+	return nil
+}
+
+// Snapshot returns the live status of all configured servers and their tunnels.
+func (c *Client) Snapshot() StatusSnapshot {
+	c.mu.Lock()
+	workers := make([]*serverWorker, 0, len(c.order))
+	for _, id := range c.order {
+		if w := c.workers[id]; w != nil {
+			workers = append(workers, w)
+		}
+	}
+	c.mu.Unlock()
+
+	servers := make([]ServerView, 0, len(workers))
+	var connectedCount int
+	var totalActive, totalTx, totalRx int64
+	for _, w := range workers {
+		sv := w.snapshot()
+		if sv.State == "connected" {
+			connectedCount++
+		}
+		totalActive += sv.ActiveConns
+		totalTx += sv.TxBytes
+		totalRx += sv.RxBytes
+		servers = append(servers, sv)
+	}
+
+	return StatusSnapshot{
+		Mode:             "client",
+		ConnectedServers: connectedCount,
+		TotalServers:     len(servers),
+		ActiveConns:      totalActive,
+		TxBytes:          totalTx,
+		RxBytes:          totalRx,
+		Servers:          servers,
+	}
+}
+
+// AddServer adds a new remote server dynamically and starts connecting if enabled.
+func (c *Client) AddServer(in ServerInput) (ServerView, error) {
+	addr := strings.TrimSpace(in.Server)
+	if addr == "" {
+		return ServerView{}, errors.New("server address is required")
+	}
+	host, port, err := config.ParseTCPURL(addr)
+	if err != nil {
+		return ServerView{}, err
+	}
+	if in.PSK == "" {
+		return ServerView{}, errors.New("psk is required")
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+
+	sc := config.ClientServer{
+		ID:         config.NewServerID(),
+		Server:     addr,
+		PSK:        in.PSK,
+		Enabled:    enabled,
+		ServerHost: host,
+		ServerPort: port,
+	}
+	w := newServerWorker(sc, c.log, c.notify)
+
+	c.mu.Lock()
+	c.order = append(c.order, sc.ID)
+	c.workers[sc.ID] = w
+	runCtx := c.runCtx
+	c.mu.Unlock()
+
+	c.persist()
+	if enabled && runCtx != nil && runCtx.Err() == nil {
+		w.start(runCtx)
+	}
+	c.notify()
+	return w.snapshot(), nil
+}
+
+// UpdateServer edits an existing server's address, PSK, or enabled flag.
+func (c *Client) UpdateServer(serverID string, in ServerInput) (ServerView, error) {
+	w, err := c.getWorker(serverID)
+	if err != nil {
+		return ServerView{}, err
+	}
+
+	oldCfg := w.configCopy()
+	newAddr := strings.TrimSpace(in.Server)
+	if newAddr == "" {
+		newAddr = oldCfg.Server
+	}
+	host, port, err := config.ParseTCPURL(newAddr)
+	if err != nil {
+		return ServerView{}, err
+	}
+	newPSK := in.PSK
+	if newPSK == "" {
+		newPSK = oldCfg.PSK
+	}
+	newEnabled := oldCfg.Enabled
+	if in.Enabled != nil {
+		newEnabled = *in.Enabled
+	}
+
+	connChanged := newAddr != oldCfg.Server || newPSK != oldCfg.PSK
+	enabledChanged := newEnabled != oldCfg.Enabled
+
+	if connChanged || !newEnabled {
+		w.stop()
+	}
+
+	w.updateEndpoint(newAddr, host, port, newPSK, newEnabled)
+	c.persist()
+
+	c.mu.Lock()
+	runCtx := c.runCtx
+	c.mu.Unlock()
+
+	if newEnabled && (connChanged || enabledChanged) && runCtx != nil && runCtx.Err() == nil {
+		w.start(runCtx)
+	}
+	c.notify()
+	return w.snapshot(), nil
+}
+
+// RemoveServer stops and deletes a remote server and all its forwarding rules.
+func (c *Client) RemoveServer(serverID string) error {
+	c.mu.Lock()
+	w, ok := c.workers[serverID]
+	if !ok {
+		c.mu.Unlock()
+		return fmt.Errorf("server %q not found", serverID)
+	}
+	delete(c.workers, serverID)
+	for i, oid := range c.order {
+		if oid == serverID {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			break
+		}
+	}
+	c.mu.Unlock()
+
+	w.stop()
+	c.persist()
+	c.notify()
+	return nil
+}
+
+// AddTunnel adds a new forwarding rule under a specific server and syncs it live.
+func (c *Client) AddTunnel(serverID string, in TunnelInput) (TunnelView, error) {
+	w, err := c.getWorker(serverID)
+	if err != nil {
+		return TunnelView{}, err
+	}
+	view, err := w.addTunnel(in, c.persist)
+	if err != nil {
+		return TunnelView{}, err
+	}
+	c.notify()
+	return view, nil
+}
+
+// UpdateTunnel edits an existing tunnel under a specific server dynamically.
+func (c *Client) UpdateTunnel(serverID, tunnelID string, in TunnelInput) (TunnelView, error) {
+	w, err := c.getWorker(serverID)
+	if err != nil {
+		return TunnelView{}, err
+	}
+	view, err := w.updateTunnel(tunnelID, in, c.persist)
+	if err != nil {
+		return TunnelView{}, err
+	}
+	c.notify()
+	return view, nil
+}
+
+// RemoveTunnel deletes a forwarding rule under a specific server dynamically.
+func (c *Client) RemoveTunnel(serverID, tunnelID string) error {
+	w, err := c.getWorker(serverID)
+	if err != nil {
+		return err
+	}
+	if err := w.removeTunnel(tunnelID, c.persist); err != nil {
+		return err
+	}
+	c.notify()
+	return nil
+}
+
+func (c *Client) getWorker(serverID string) (*serverWorker, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w := c.workers[serverID]
+	if w == nil {
+		return nil, fmt.Errorf("server %q not found", serverID)
+	}
+	return w, nil
+}
+
+func (c *Client) persist() {
+	c.mu.Lock()
+	workers := make([]*serverWorker, 0, len(c.order))
+	for _, id := range c.order {
+		if w := c.workers[id]; w != nil {
+			workers = append(workers, w)
+		}
+	}
+	c.mu.Unlock()
+
+	all := make([]config.ClientServer, 0, len(workers))
+	for _, w := range workers {
+		all = append(all, w.configCopy())
+	}
+	if err := config.SaveClient(c.cfg, all); err != nil {
+		c.log.Warn("persist client config failed", "err", err)
+	}
+}
+
+// Subscribe registers a non-blocking notification channel for SSE.
+func (c *Client) Subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	c.subMu.Lock()
+	c.subs[ch] = struct{}{}
+	c.subMu.Unlock()
+	return ch, func() {
+		c.subMu.Lock()
+		delete(c.subs, ch)
+		c.subMu.Unlock()
+	}
+}
+
+func (c *Client) notify() {
+	c.subMu.Lock()
+	for ch := range c.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	c.subMu.Unlock()
+}
+
+// -- per-server worker -----------------------------------------------------
+
+type serverWorker struct {
+	id     string
+	log    *slog.Logger
+	notify func()
+
+	lifeMu sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
+
 	mu          sync.Mutex
+	serverAddr  string
+	serverHost  string
+	serverPort  int
+	psk         string
+	enabled     bool
 	order       []string
 	tunnels     map[string]*tunnelEntry
 	state       string
@@ -158,54 +507,157 @@ type Client struct {
 	connClosed bool
 	conns      map[net.Conn]struct{}
 
-	subMu sync.Mutex
-	subs  map[chan struct{}]struct{}
-
 	totalActive atomic.Int64
 	totalTx     atomic.Int64
 	totalRx     atomic.Int64
 
-	wg           sync.WaitGroup
-	shutdownOnce sync.Once
+	wg sync.WaitGroup
 }
 
-// New builds a client from validated configuration.
-func New(cfg config.Client, logger *slog.Logger) *Client {
-	c := &Client{
-		cfg:     cfg,
-		log:     logger.With("component", "client"),
-		order:   make([]string, 0, len(cfg.Tunnels)),
-		tunnels: make(map[string]*tunnelEntry, len(cfg.Tunnels)),
-		state:   "connecting",
-		conns:   make(map[net.Conn]struct{}),
-		subs:    make(map[chan struct{}]struct{}),
+func newServerWorker(sc config.ClientServer, baseLog *slog.Logger, notify func()) *serverWorker {
+	initState := "connecting"
+	if !sc.Enabled {
+		initState = "disabled"
 	}
-	for _, t := range cfg.Tunnels {
+	w := &serverWorker{
+		id:         sc.ID,
+		log:        baseLog.With("server", sc.Server),
+		notify:     notify,
+		serverAddr: sc.Server,
+		serverHost: sc.ServerHost,
+		serverPort: sc.ServerPort,
+		psk:        sc.PSK,
+		enabled:    sc.Enabled,
+		order:      make([]string, 0, len(sc.Tunnels)),
+		tunnels:    make(map[string]*tunnelEntry, len(sc.Tunnels)),
+		state:      initState,
+		conns:      make(map[net.Conn]struct{}),
+	}
+	for _, t := range sc.Tunnels {
+		if t.ID == "" {
+			t.ID = config.NewTunnelID()
+		}
 		st := "disconnected"
 		if !t.Enabled {
 			st = "disabled"
 		}
-		c.order = append(c.order, t.ID)
-		c.tunnels[t.ID] = &tunnelEntry{spec: t, status: st}
+		w.order = append(w.order, t.ID)
+		w.tunnels[t.ID] = &tunnelEntry{spec: t, status: st}
 	}
-	return c
+	return w
 }
 
-// Run keeps the client connected to the server until ctx is cancelled.
-func (c *Client) Run(ctx context.Context) error {
+func (w *serverWorker) isEnabled() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.enabled
+}
+
+func (w *serverWorker) configCopy() config.ClientServer {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	tunnels := make([]protocol.TunnelSpec, 0, len(w.order))
+	for _, id := range w.order {
+		if e := w.tunnels[id]; e != nil {
+			tunnels = append(tunnels, e.spec)
+		}
+	}
+	return config.ClientServer{
+		ID:         w.id,
+		Server:     w.serverAddr,
+		PSK:        w.psk,
+		Enabled:    w.enabled,
+		Tunnels:    tunnels,
+		ServerHost: w.serverHost,
+		ServerPort: w.serverPort,
+	}
+}
+
+func (w *serverWorker) updateEndpoint(addr, host string, port int, psk string, enabled bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.serverAddr = addr
+	w.serverHost = host
+	w.serverPort = port
+	w.psk = psk
+	w.enabled = enabled
+	w.log = w.log.With("server", addr)
+	if !enabled {
+		w.state = "disabled"
+		w.lastError = ""
+		w.sessionID = ""
+		w.connectedAt = nil
+		for _, e := range w.tunnels {
+			if e.spec.Enabled {
+				e.status = "disconnected"
+				e.errMsg = ""
+			}
+		}
+	} else if w.state == "disabled" {
+		w.state = "connecting"
+		w.lastError = ""
+	}
+}
+
+func (w *serverWorker) start(parentCtx context.Context) {
+	w.lifeMu.Lock()
+	if w.done != nil {
+		w.lifeMu.Unlock()
+		return
+	}
+	w.connMu.Lock()
+	w.connClosed = false
+	w.connMu.Unlock()
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	w.cancel = cancel
+	w.done = done
+	w.lifeMu.Unlock()
+
+	w.mu.Lock()
+	w.state = "connecting"
+	w.lastError = ""
+	w.mu.Unlock()
+	w.notify()
+
+	go func() {
+		defer close(done)
+		w.runLoop(ctx)
+	}()
+}
+
+func (w *serverWorker) stop() {
+	w.lifeMu.Lock()
+	cancel := w.cancel
+	done := w.done
+	w.cancel = nil
+	w.done = nil
+	w.lifeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	w.closeAllConns()
+	if done != nil {
+		<-done
+	}
+}
+
+func (w *serverWorker) runLoop(ctx context.Context) {
 	watchDone := make(chan struct{})
 	defer close(watchDone)
 	go func() {
 		select {
 		case <-ctx.Done():
-			c.closeAll()
+			w.closeAllConns()
 		case <-watchDone:
 		}
 	}()
 
 	backoff := minReconnectDelay
 	for ctx.Err() == nil {
-		connected, err := c.session(ctx)
+		connected, err := w.session(ctx)
 		if ctx.Err() != nil {
 			break
 		}
@@ -213,27 +665,27 @@ func (c *Client) Run(ctx context.Context) error {
 			backoff = minReconnectDelay
 		}
 		if err != nil {
-			c.log.Warn("session ended", "err", err)
-			c.mu.Lock()
+			w.log.Warn("session ended", "err", err)
+			w.mu.Lock()
 			if errors.Is(err, secure.ErrAuthFailed) {
-				c.state = "auth_failed"
+				w.state = "auth_failed"
 			} else {
-				c.state = "reconnecting"
+				w.state = "reconnecting"
 			}
-			c.lastError = err.Error()
-			c.sessionID = ""
-			c.connectedAt = nil
-			for _, e := range c.tunnels {
+			w.lastError = err.Error()
+			w.sessionID = ""
+			w.connectedAt = nil
+			for _, e := range w.tunnels {
 				if e.spec.Enabled {
 					e.status = "disconnected"
 					e.errMsg = ""
 				}
 			}
-			c.mu.Unlock()
-			c.notify()
+			w.mu.Unlock()
+			w.notify()
 		}
 
-		c.log.Info("reconnecting", "delay", backoff.String())
+		w.log.Info("reconnecting", "delay", backoff.String())
 		timer := time.NewTimer(backoff)
 		select {
 		case <-timer.C:
@@ -246,20 +698,17 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 	}
 
-	c.closeAll()
-	c.wg.Wait()
-	c.log.Info("client stopped")
-	return nil
+	w.closeAllConns()
+	w.wg.Wait()
 }
 
-// Snapshot returns the current client status and tunnel list for the Web API.
-func (c *Client) Snapshot() StatusSnapshot {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (w *serverWorker) snapshot() ServerView {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
-	tunnels := make([]TunnelView, 0, len(c.order))
-	for _, id := range c.order {
-		e := c.tunnels[id]
+	tunnels := make([]TunnelView, 0, len(w.order))
+	for _, id := range w.order {
+		e := w.tunnels[id]
 		if e == nil {
 			continue
 		}
@@ -278,107 +727,98 @@ func (c *Client) Snapshot() StatusSnapshot {
 		})
 	}
 	var connAt *time.Time
-	if c.connectedAt != nil {
-		t := *c.connectedAt
+	if w.connectedAt != nil {
+		t := *w.connectedAt
 		connAt = &t
 	}
-	return StatusSnapshot{
-		Mode:        "client",
-		ServerAddr:  c.cfg.Server,
-		State:       c.state,
-		LastError:   c.lastError,
-		SessionID:   c.sessionID,
+	return ServerView{
+		ID:          w.id,
+		ServerAddr:  w.serverAddr,
+		HasPSK:      w.psk != "",
+		Enabled:     w.enabled,
+		State:       w.state,
+		LastError:   w.lastError,
+		SessionID:   w.sessionID,
 		ConnectedAt: connAt,
-		ActiveConns: c.totalActive.Load(),
-		TxBytes:     c.totalTx.Load(),
-		RxBytes:     c.totalRx.Load(),
+		ActiveConns: w.totalActive.Load(),
+		TxBytes:     w.totalTx.Load(),
+		RxBytes:     w.totalRx.Load(),
 		Tunnels:     tunnels,
 	}
 }
 
-// AddTunnel adds a new forwarding rule dynamically and syncs it with the server.
-func (c *Client) AddTunnel(in TunnelInput) (TunnelView, error) {
+func (w *serverWorker) addTunnel(in TunnelInput, persist func()) (TunnelView, error) {
 	spec, err := normalizeInput(config.NewTunnelID(), in, true)
 	if err != nil {
 		return TunnelView{}, err
 	}
 
-	c.mu.Lock()
+	w.mu.Lock()
 	if spec.Enabled {
-		for _, e := range c.tunnels {
+		for _, e := range w.tunnels {
 			if e.spec.Enabled && e.spec.RemoteIP == spec.RemoteIP && e.spec.RemotePort == spec.RemotePort {
-				c.mu.Unlock()
-				return TunnelView{}, fmt.Errorf("remote %s:%d is already configured", spec.RemoteIP, spec.RemotePort)
+				w.mu.Unlock()
+				return TunnelView{}, fmt.Errorf("remote %s:%d is already configured on this server", spec.RemoteIP, spec.RemotePort)
 			}
 		}
 	}
 	entry := &tunnelEntry{spec: spec}
 	if !spec.Enabled {
 		entry.status = "disabled"
-	} else if c.active != nil {
+	} else if w.active != nil {
 		entry.status = "pending"
 	} else {
 		entry.status = "disconnected"
 	}
-	c.order = append(c.order, spec.ID)
-	c.tunnels[spec.ID] = entry
-	active := c.active
-	allSpecs := c.collectSpecsLocked()
-	c.mu.Unlock()
+	w.order = append(w.order, spec.ID)
+	w.tunnels[spec.ID] = entry
+	active := w.active
+	w.mu.Unlock()
 
-	if err := config.SaveClientTunnels(c.cfg, allSpecs); err != nil {
-		c.log.Warn("persist client config failed", "err", err)
-	}
+	persist()
 
 	if spec.Enabled && active != nil {
-		c.syncAdd(active, spec)
+		w.syncAdd(active, spec)
 	}
-	c.notify()
-	return c.tunnelView(spec.ID)
+	return w.tunnelView(spec.ID)
 }
 
-// RemoveTunnel deletes a forwarding rule dynamically and closes its remote listener.
-func (c *Client) RemoveTunnel(id string) error {
-	c.mu.Lock()
-	entry, ok := c.tunnels[id]
+func (w *serverWorker) removeTunnel(id string, persist func()) error {
+	w.mu.Lock()
+	entry, ok := w.tunnels[id]
 	if !ok {
-		c.mu.Unlock()
+		w.mu.Unlock()
 		return fmt.Errorf("tunnel %q not found", id)
 	}
 	wasEnabled := entry.spec.Enabled
-	delete(c.tunnels, id)
-	for i, oid := range c.order {
+	delete(w.tunnels, id)
+	for i, oid := range w.order {
 		if oid == id {
-			c.order = append(c.order[:i], c.order[i+1:]...)
+			w.order = append(w.order[:i], w.order[i+1:]...)
 			break
 		}
 	}
-	active := c.active
-	allSpecs := c.collectSpecsLocked()
-	c.mu.Unlock()
+	active := w.active
+	w.mu.Unlock()
 
-	if err := config.SaveClientTunnels(c.cfg, allSpecs); err != nil {
-		c.log.Warn("persist client config failed", "err", err)
-	}
+	persist()
 
 	if wasEnabled && active != nil {
 		_, err := active.request(func(reqID int) protocol.Message {
 			return &protocol.RemoveTunnelReq{Type: protocol.KindRemoveTunnelReq, ReqID: reqID, ID: id}
 		}, rpcTimeout)
 		if err != nil {
-			c.log.Warn("removeTunnel rpc failed", "tunnel", id, "err", err)
+			w.log.Warn("removeTunnel rpc failed", "tunnel", id, "err", err)
 		}
 	}
-	c.notify()
 	return nil
 }
 
-// UpdateTunnel edits an existing tunnel's endpoints or enabled flag dynamically.
-func (c *Client) UpdateTunnel(id string, in TunnelInput) (TunnelView, error) {
-	c.mu.Lock()
-	entry, ok := c.tunnels[id]
+func (w *serverWorker) updateTunnel(id string, in TunnelInput, persist func()) (TunnelView, error) {
+	w.mu.Lock()
+	entry, ok := w.tunnels[id]
 	if !ok {
-		c.mu.Unlock()
+		w.mu.Unlock()
 		return TunnelView{}, fmt.Errorf("tunnel %q not found", id)
 	}
 	oldSpec := entry.spec
@@ -403,14 +843,14 @@ func (c *Client) UpdateTunnel(id string, in TunnelInput) (TunnelView, error) {
 	}
 	spec, err := normalizeInput(id, merged, oldSpec.Enabled)
 	if err != nil {
-		c.mu.Unlock()
+		w.mu.Unlock()
 		return TunnelView{}, err
 	}
 	if spec.Enabled {
-		for otherID, e := range c.tunnels {
+		for otherID, e := range w.tunnels {
 			if otherID != id && e.spec.Enabled && e.spec.RemoteIP == spec.RemoteIP && e.spec.RemotePort == spec.RemotePort {
-				c.mu.Unlock()
-				return TunnelView{}, fmt.Errorf("remote %s:%d is already configured", spec.RemoteIP, spec.RemotePort)
+				w.mu.Unlock()
+				return TunnelView{}, fmt.Errorf("remote %s:%d is already configured on this server", spec.RemoteIP, spec.RemotePort)
 			}
 		}
 	}
@@ -419,20 +859,17 @@ func (c *Client) UpdateTunnel(id string, in TunnelInput) (TunnelView, error) {
 	if !spec.Enabled {
 		entry.status = "disabled"
 		entry.errMsg = ""
-	} else if c.active == nil {
+	} else if w.active == nil {
 		entry.status = "disconnected"
 		entry.errMsg = ""
 	} else {
 		entry.status = "pending"
 		entry.errMsg = ""
 	}
-	active := c.active
-	allSpecs := c.collectSpecsLocked()
-	c.mu.Unlock()
+	active := w.active
+	w.mu.Unlock()
 
-	if err := config.SaveClientTunnels(c.cfg, allSpecs); err != nil {
-		c.log.Warn("persist client config failed", "err", err)
-	}
+	persist()
 
 	if active != nil {
 		remoteChanged := oldSpec.RemoteIP != spec.RemoteIP || oldSpec.RemotePort != spec.RemotePort
@@ -442,30 +879,27 @@ func (c *Client) UpdateTunnel(id string, in TunnelInput) (TunnelView, error) {
 			}, rpcTimeout)
 		}
 		if spec.Enabled && (!oldSpec.Enabled || remoteChanged) {
-			c.syncAdd(active, spec)
+			w.syncAdd(active, spec)
 		} else if spec.Enabled && oldSpec.Enabled && !remoteChanged {
-			// Only local target changed; remote listener stays active.
-			c.mu.Lock()
-			if e := c.tunnels[id]; e != nil {
+			w.mu.Lock()
+			if e := w.tunnels[id]; e != nil {
 				e.status = "listening"
 				e.errMsg = ""
 			}
-			c.mu.Unlock()
+			w.mu.Unlock()
 		}
 	}
-
-	c.notify()
-	return c.tunnelView(id)
+	return w.tunnelView(id)
 }
 
-func (c *Client) syncAdd(active *activeControl, spec protocol.TunnelSpec) {
+func (w *serverWorker) syncAdd(active *activeControl, spec protocol.TunnelSpec) {
 	msg, err := active.request(func(reqID int) protocol.Message {
 		return &protocol.AddTunnelReq{Type: protocol.KindAddTunnelReq, ReqID: reqID, Tunnel: spec}
 	}, rpcTimeout)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e := c.tunnels[spec.ID]
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	e := w.tunnels[spec.ID]
 	if e == nil {
 		return
 	}
@@ -485,10 +919,10 @@ func (c *Client) syncAdd(active *activeControl, spec protocol.TunnelSpec) {
 	}
 }
 
-func (c *Client) tunnelView(id string) (TunnelView, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e := c.tunnels[id]
+func (w *serverWorker) tunnelView(id string) (TunnelView, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	e := w.tunnels[id]
 	if e == nil {
 		return TunnelView{}, fmt.Errorf("tunnel %q not found", id)
 	}
@@ -505,16 +939,6 @@ func (c *Client) tunnelView(id string) (TunnelView, error) {
 		TxBytes:     e.txBytes.Load(),
 		RxBytes:     e.rxBytes.Load(),
 	}, nil
-}
-
-func (c *Client) collectSpecsLocked() []protocol.TunnelSpec {
-	out := make([]protocol.TunnelSpec, 0, len(c.order))
-	for _, id := range c.order {
-		if e := c.tunnels[id]; e != nil {
-			out = append(out, e.spec)
-		}
-	}
-	return out
 }
 
 func normalizeInput(id string, in TunnelInput, defaultEnabled bool) (protocol.TunnelSpec, error) {
@@ -546,89 +970,67 @@ func normalizeInput(id string, in TunnelInput, defaultEnabled bool) (protocol.Tu
 	}, nil
 }
 
-// Subscribe registers a non-blocking notification channel for SSE.
-func (c *Client) Subscribe() (<-chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	c.subMu.Lock()
-	c.subs[ch] = struct{}{}
-	c.subMu.Unlock()
-	return ch, func() {
-		c.subMu.Lock()
-		delete(c.subs, ch)
-		c.subMu.Unlock()
-	}
-}
-
-func (c *Client) notify() {
-	c.subMu.Lock()
-	for ch := range c.subs {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-	c.subMu.Unlock()
-}
-
 // -- connection tracking ---------------------------------------------------
 
-func (c *Client) closeAll() {
-	c.shutdownOnce.Do(func() {
-		c.connMu.Lock()
-		c.connClosed = true
-		conns := make([]net.Conn, 0, len(c.conns))
-		for conn := range c.conns {
-			conns = append(conns, conn)
-		}
-		c.conns = make(map[net.Conn]struct{})
-		c.connMu.Unlock()
-		for _, conn := range conns {
-			_ = conn.Close()
-		}
-	})
+func (w *serverWorker) closeAllConns() {
+	w.connMu.Lock()
+	w.connClosed = true
+	conns := make([]net.Conn, 0, len(w.conns))
+	for conn := range w.conns {
+		conns = append(conns, conn)
+	}
+	w.conns = make(map[net.Conn]struct{})
+	w.connMu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
 }
 
-func (c *Client) track(conn net.Conn) bool {
-	c.connMu.Lock()
-	if c.connClosed {
-		c.connMu.Unlock()
+func (w *serverWorker) track(conn net.Conn) bool {
+	w.connMu.Lock()
+	if w.connClosed {
+		w.connMu.Unlock()
 		_ = conn.Close()
 		return false
 	}
-	c.conns[conn] = struct{}{}
-	c.connMu.Unlock()
+	w.conns[conn] = struct{}{}
+	w.connMu.Unlock()
 	return true
 }
 
-func (c *Client) closeConn(conn net.Conn) {
+func (w *serverWorker) closeConn(conn net.Conn) {
 	_ = conn.Close()
-	c.connMu.Lock()
-	delete(c.conns, conn)
-	c.connMu.Unlock()
+	w.connMu.Lock()
+	delete(w.conns, conn)
+	w.connMu.Unlock()
 }
 
 // -- session lifecycle -----------------------------------------------------
 
-func (c *Client) session(ctx context.Context) (bool, error) {
-	raw, err := c.dial(ctx, c.cfg.ServerHost, c.cfg.ServerPort, serverConnectTimeout)
-	if err != nil {
-		return false, fmt.Errorf("connect server %s: %w", c.cfg.Server, err)
-	}
-	defer c.closeConn(raw)
+func (w *serverWorker) session(ctx context.Context) (bool, error) {
+	w.mu.Lock()
+	addr, host, port, psk := w.serverAddr, w.serverHost, w.serverPort, w.psk
+	w.mu.Unlock()
 
-	ctrl, err := wire.HandshakeClient(raw, c.cfg.PSK, handshakeTimeout)
+	raw, err := w.dial(ctx, host, port, serverConnectTimeout)
+	if err != nil {
+		return false, fmt.Errorf("connect server %s: %w", addr, err)
+	}
+	defer w.closeConn(raw)
+
+	ctrl, err := wire.HandshakeClient(raw, psk, handshakeTimeout)
 	if err != nil {
 		return false, fmt.Errorf("handshake: %w", err)
 	}
 
-	c.mu.Lock()
-	enabledTunnels := make([]protocol.TunnelSpec, 0, len(c.order))
-	for _, id := range c.order {
-		if e := c.tunnels[id]; e != nil && e.spec.Enabled {
+	w.mu.Lock()
+	enabledTunnels := make([]protocol.TunnelSpec, 0, len(w.order))
+	for _, id := range w.order {
+		if e := w.tunnels[id]; e != nil && e.spec.Enabled {
 			enabledTunnels = append(enabledTunnels, e.spec)
 		}
 	}
-	c.mu.Unlock()
+	w.mu.Unlock()
 
 	if err := ctrl.WriteControlTimeout(protocol.NewLoginReq(enabledTunnels), controlWriteTimeout); err != nil {
 		return false, fmt.Errorf("send loginReq: %w", err)
@@ -653,14 +1055,14 @@ func (c *Client) session(ctx context.Context) (bool, error) {
 		waiters:   make(map[int]chan protocol.Message),
 	}
 	now := time.Now()
-	c.mu.Lock()
-	c.active = act
-	c.state = "connected"
-	c.lastError = ""
-	c.sessionID = res.SessionID
-	c.connectedAt = &now
+	w.mu.Lock()
+	w.active = act
+	w.state = "connected"
+	w.lastError = ""
+	w.sessionID = res.SessionID
+	w.connectedAt = &now
 	for _, r := range res.Results {
-		if e := c.tunnels[r.ID]; e != nil {
+		if e := w.tunnels[r.ID]; e != nil {
 			if r.OK {
 				e.status = "listening"
 				e.errMsg = ""
@@ -670,18 +1072,18 @@ func (c *Client) session(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	c.mu.Unlock()
+	w.mu.Unlock()
 	defer func() {
 		act.markClosed()
-		c.mu.Lock()
-		if c.active == act {
-			c.active = nil
+		w.mu.Lock()
+		if w.active == act {
+			w.active = nil
 		}
-		c.mu.Unlock()
+		w.mu.Unlock()
 	}()
 
-	c.log.Info("connected", "session", res.SessionID, "tunnels", len(enabledTunnels))
-	c.notify()
+	w.log.Info("connected", "session", res.SessionID, "tunnels", len(enabledTunnels))
+	w.notify()
 
 	for {
 		if err := ctrl.SetReadDeadline(time.Now().Add(controlReadTimeout)); err != nil {
@@ -700,10 +1102,10 @@ func (c *Client) session(ctx context.Context) (bool, error) {
 		}
 		switch m := msg.(type) {
 		case *protocol.ConnectReq:
-			c.wg.Add(1)
+			w.wg.Add(1)
 			go func() {
-				defer c.wg.Done()
-				c.handleConnectReq(ctx, res.SessionID, m)
+				defer w.wg.Done()
+				w.handleConnectReq(ctx, res.SessionID, m)
 			}()
 		case *protocol.Ping:
 			if err := ctrl.WriteControlTimeout(&protocol.Pong{Type: protocol.KindPong, ID: m.ID}, controlWriteTimeout); err != nil {
@@ -714,41 +1116,42 @@ func (c *Client) session(ctx context.Context) (bool, error) {
 		case *protocol.RemoveTunnelRes:
 			act.resolve(m.ReqID, m)
 		default:
-			c.log.Debug("ignored control message", "type", msg.Kind())
+			w.log.Debug("ignored control message", "type", msg.Kind())
 		}
 	}
 }
 
-func (c *Client) handleConnectReq(ctx context.Context, sessionID string, req *protocol.ConnectReq) {
-	c.mu.Lock()
-	entry := c.tunnels[req.TunnelID]
+func (w *serverWorker) handleConnectReq(ctx context.Context, sessionID string, req *protocol.ConnectReq) {
+	w.mu.Lock()
+	entry := w.tunnels[req.TunnelID]
 	var spec protocol.TunnelSpec
 	if entry != nil {
 		spec = entry.spec
 	}
-	c.mu.Unlock()
+	host, port, psk := w.serverHost, w.serverPort, w.psk
+	w.mu.Unlock()
 
 	if entry == nil || !spec.Enabled {
-		c.log.Warn("connectReq for unknown or disabled tunnel", "tunnel", req.TunnelID, "task", req.TaskID)
+		w.log.Warn("connectReq for unknown or disabled tunnel", "tunnel", req.TunnelID, "task", req.TaskID)
 		return
 	}
 
-	dataRaw, err := c.dial(ctx, c.cfg.ServerHost, c.cfg.ServerPort, dataConnectTimeout)
+	dataRaw, err := w.dial(ctx, host, port, dataConnectTimeout)
 	if err != nil {
-		c.log.Error("connect data channel failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
+		w.log.Error("connect data channel failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
 		return
 	}
-	defer c.closeConn(dataRaw)
+	defer w.closeConn(dataRaw)
 
-	data, err := wire.HandshakeClient(dataRaw, c.cfg.PSK, handshakeTimeout)
+	data, err := wire.HandshakeClient(dataRaw, psk, handshakeTimeout)
 	if err != nil {
-		c.log.Error("data handshake failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
+		w.log.Error("data handshake failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
 		return
 	}
 
-	localRaw, err := c.dial(ctx, spec.LocalIP, spec.LocalPort, localConnectTimeout)
+	localRaw, err := w.dial(ctx, spec.LocalIP, spec.LocalPort, localConnectTimeout)
 	if err != nil {
-		c.log.Error("connect local service failed",
+		w.log.Error("connect local service failed",
 			"target", net.JoinHostPort(spec.LocalIP, strconv.Itoa(spec.LocalPort)),
 			"tunnel", req.TunnelID, "task", req.TaskID, "err", err)
 		_ = data.WriteControlTimeout(&protocol.ConnectRes{
@@ -761,7 +1164,7 @@ func (c *Client) handleConnectReq(ctx context.Context, sessionID string, req *pr
 		}, controlWriteTimeout)
 		return
 	}
-	defer c.closeConn(localRaw)
+	defer w.closeConn(localRaw)
 
 	if err := data.WriteControlTimeout(&protocol.ConnectRes{
 		Type:      protocol.KindConnectRes,
@@ -770,31 +1173,31 @@ func (c *Client) handleConnectReq(ctx context.Context, sessionID string, req *pr
 		TunnelID:  req.TunnelID,
 		TaskID:    req.TaskID,
 	}, controlWriteTimeout); err != nil {
-		c.log.Error("send connectRes failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
+		w.log.Error("send connectRes failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
 		return
 	}
 
 	entry.activeConns.Add(1)
-	c.totalActive.Add(1)
-	c.notify()
+	w.totalActive.Add(1)
+	w.notify()
 
 	relay.Bridge(localRaw, data, relay.Counters{
 		OnPlainToFramed: func(n int64) {
 			entry.txBytes.Add(n)
-			c.totalTx.Add(n)
+			w.totalTx.Add(n)
 		},
 		OnFramedToPlain: func(n int64) {
 			entry.rxBytes.Add(n)
-			c.totalRx.Add(n)
+			w.totalRx.Add(n)
 		},
 	})
 
 	entry.activeConns.Add(-1)
-	c.totalActive.Add(-1)
-	c.notify()
+	w.totalActive.Add(-1)
+	w.notify()
 }
 
-func (c *Client) dial(ctx context.Context, host string, port int, timeout time.Duration) (net.Conn, error) {
+func (w *serverWorker) dial(ctx context.Context, host string, port int, timeout time.Duration) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var dialer net.Dialer
@@ -802,7 +1205,7 @@ func (c *Client) dial(ctx context.Context, host string, port int, timeout time.D
 	if err != nil {
 		return nil, err
 	}
-	if !c.track(conn) {
+	if !w.track(conn) {
 		return nil, errors.New("client shutting down")
 	}
 	return conn, nil

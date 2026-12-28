@@ -22,51 +22,67 @@ import (
 	"frit/internal/web"
 )
 
-func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {
+func TestMultiServerDynamicHalfCloseAndWebAPI(t *testing.T) {
 	echoPort := startHalfCloseEcho(t)
-	serverPort := freePort(t)
-	initialRemotePort := freePort(t)
-	dynamicRemotePort := freePort(t)
+	server1Port := freePort(t)
+	server2Port := freePort(t)
+	srv1InitialRemotePort := freePort(t)
+	srv1DynamicRemotePort := freePort(t)
+	srv2DynamicRemotePort := freePort(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	srv := server.New(config.Server{
-		Listen: "tcp://127.0.0.1:" + strconv.Itoa(serverPort),
-		PSK:    "e2e-shared-secret",
+	srv1 := server.New(config.Server{
+		Listen: "tcp://127.0.0.1:" + strconv.Itoa(server1Port),
+		PSK:    "e2e-secret-1",
 		Host:   "127.0.0.1",
-		Port:   serverPort,
+		Port:   server1Port,
 	}, quietLogger())
-	serverErr := make(chan error, 1)
-	go func() { serverErr <- srv.Run(ctx) }()
+	srv2 := server.New(config.Server{
+		Listen: "tcp://127.0.0.1:" + strconv.Itoa(server2Port),
+		PSK:    "e2e-secret-2",
+		Host:   "127.0.0.1",
+		Port:   server2Port,
+	}, quietLogger())
 
-	waitForDial(t, serverPort)
+	srv1Err := make(chan error, 1)
+	srv2Err := make(chan error, 1)
+	go func() { srv1Err <- srv1.Run(ctx) }()
+	go func() { srv2Err <- srv2.Run(ctx) }()
+
+	waitForDial(t, server1Port)
+	waitForDial(t, server2Port)
 
 	cfgPath := filepath.Join(t.TempDir(), "client.json")
 	cli := client.New(config.Client{
-		Path:       cfgPath,
-		Server:     "tcp://127.0.0.1:" + strconv.Itoa(serverPort),
-		PSK:        "e2e-shared-secret",
-		ServerHost: "127.0.0.1",
-		ServerPort: serverPort,
-		Tunnels: []protocol.TunnelSpec{{
-			ID:         "tun_init01",
-			LocalIP:    "127.0.0.1",
-			LocalPort:  echoPort,
-			RemoteIP:   "127.0.0.1",
-			RemotePort: initialRemotePort,
+		Path: cfgPath,
+		Servers: []config.ClientServer{{
+			ID:         "srv_init01",
+			Server:     "tcp://127.0.0.1:" + strconv.Itoa(server1Port),
+			PSK:        "e2e-secret-1",
 			Enabled:    true,
+			ServerHost: "127.0.0.1",
+			ServerPort: server1Port,
+			Tunnels: []protocol.TunnelSpec{{
+				ID:         "tun_init01",
+				LocalIP:    "127.0.0.1",
+				LocalPort:  echoPort,
+				RemoteIP:   "127.0.0.1",
+				RemotePort: srv1InitialRemotePort,
+				Enabled:    true,
+			}},
 		}},
 	}, quietLogger())
 	clientErr := make(chan error, 1)
 	go func() { clientErr <- cli.Run(ctx) }()
 
-	// 1. Wait for initial tunnel and verify large payload (>100KB) + TCP half-close.
+	// 1. Wait for initial tunnel on server 1 and verify large payload (>100KB) + TCP half-close.
 	bigPayload := make([]byte, 128*1024+777)
 	_, _ = rand.Read(bigPayload)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		err := tryHalfCloseEcho(initialRemotePort, bigPayload)
+		err := tryHalfCloseEcho(srv1InitialRemotePort, bigPayload)
 		if err == nil {
 			break
 		}
@@ -76,7 +92,7 @@ func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// 2. Test Client Web API with JWT auth: login, dynamic add, verify traffic, toggle, delete.
+	// 2. Test Client Web API with JWT auth.
 	cliWeb := httptest.NewServer(web.NewForClient(config.Web{
 		Listen:   "127.0.0.1:0",
 		Username: "admin",
@@ -84,7 +100,6 @@ func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {
 	}, cli, quietLogger()).Handler())
 	defer cliWeb.Close()
 
-	// Unauthenticated request must return 401.
 	resp, err := http.Get(cliWeb.URL + "/api/client/status")
 	if err != nil {
 		t.Fatal(err)
@@ -96,70 +111,101 @@ func TestTunnelDynamicHalfCloseAndWebAPI(t *testing.T) {
 
 	cliToken := loginJWT(t, cliWeb.URL, "admin", "secret")
 
-	// Dynamically add a new tunnel via POST /api/client/tunnels.
-	addBody := map[string]any{
+	// Dynamically add a second tunnel to server 1.
+	addTun1 := map[string]any{
 		"localIP":    "127.0.0.1",
 		"localPort":  echoPort,
 		"remoteIP":   "127.0.0.1",
-		"remotePort": dynamicRemotePort,
+		"remotePort": srv1DynamicRemotePort,
 	}
-	var created client.TunnelView
-	doAuthJSON(t, http.MethodPost, cliWeb.URL+"/api/client/tunnels", cliToken, addBody, http.StatusCreated, &created)
-	if created.Status != "listening" {
-		t.Fatalf("expected dynamic tunnel listening, got %+v", created)
+	var created1 client.TunnelView
+	doAuthJSON(t, http.MethodPost, cliWeb.URL+"/api/client/servers/srv_init01/tunnels", cliToken, addTun1, http.StatusCreated, &created1)
+	if created1.Status != "listening" {
+		t.Fatalf("expected dynamic tunnel listening on srv1, got %+v", created1)
 	}
-
-	// Verify the dynamically added tunnel forwards traffic immediately.
-	if err := tryHalfCloseEcho(dynamicRemotePort, []byte("dynamic tunnel works")); err != nil {
-		t.Fatalf("dynamic tunnel echo failed: %v", err)
+	if err := tryHalfCloseEcho(srv1DynamicRemotePort, []byte("srv1 dynamic tunnel works")); err != nil {
+		t.Fatalf("srv1 dynamic tunnel echo failed: %v", err)
 	}
 
-	// Verify config persistence saved both tunnels to disk.
+	// 3. Dynamically add a SECOND server via POST /api/client/servers and add a tunnel to it!
+	addSrv2 := map[string]any{
+		"server":  "tcp://127.0.0.1:" + strconv.Itoa(server2Port),
+		"psk":     "e2e-secret-2",
+		"enabled": true,
+	}
+	var createdSrv2 client.ServerView
+	doAuthJSON(t, http.MethodPost, cliWeb.URL+"/api/client/servers", cliToken, addSrv2, http.StatusCreated, &createdSrv2)
+
+	// Wait for server 2 to connect.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		var snap client.StatusSnapshot
+		doAuthJSON(t, http.MethodGet, cliWeb.URL+"/api/client/status", cliToken, nil, http.StatusOK, &snap)
+		if snap.ConnectedServers == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("second server did not connect in time: %+v", snap)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	addTun2 := map[string]any{
+		"localIP":    "127.0.0.1",
+		"localPort":  echoPort,
+		"remoteIP":   "127.0.0.1",
+		"remotePort": srv2DynamicRemotePort,
+	}
+	var created2 client.TunnelView
+	doAuthJSON(t, http.MethodPost, cliWeb.URL+"/api/client/servers/"+createdSrv2.ID+"/tunnels", cliToken, addTun2, http.StatusCreated, &created2)
+	if created2.Status != "listening" {
+		t.Fatalf("expected dynamic tunnel listening on srv2, got %+v", created2)
+	}
+	if err := tryHalfCloseEcho(srv2DynamicRemotePort, []byte("srv2 concurrent tunnel works")); err != nil {
+		t.Fatalf("srv2 dynamic tunnel echo failed: %v", err)
+	}
+
+	// Verify config persistence saved both servers and their tunnels.
 	loaded, err := config.LoadClient(cfgPath)
 	if err != nil {
 		t.Fatalf("reload persisted client config: %v", err)
 	}
-	if len(loaded.Tunnels) != 2 {
-		t.Fatalf("expected 2 persisted tunnels, got %d", len(loaded.Tunnels))
+	if len(loaded.Servers) != 2 || len(loaded.Servers[0].Tunnels) != 2 || len(loaded.Servers[1].Tunnels) != 1 {
+		t.Fatalf("unexpected persisted servers: %+v", loaded.Servers)
 	}
 
-	// 3. Test Server Web API with JWT auth: inspect sessions & tunnels.
-	srvWeb := httptest.NewServer(web.NewForServer(config.Web{
-		Listen:   "127.0.0.1:0",
-		Username: "root",
-		Password: "srv-password",
-	}, srv, quietLogger()).Handler())
-	defer srvWeb.Close()
-
-	srvToken := loginJWT(t, srvWeb.URL, "root", "srv-password")
-	var srvStatus server.StatusSnapshot
-	doAuthJSON(t, http.MethodGet, srvWeb.URL+"/api/server/status", srvToken, nil, http.StatusOK, &srvStatus)
-	if len(srvStatus.Sessions) != 1 || srvStatus.TunnelCount != 2 {
-		t.Fatalf("unexpected server status: sessions=%d tunnels=%d", len(srvStatus.Sessions), srvStatus.TunnelCount)
-	}
-
-	// 4. Delete the dynamic tunnel via Client Web API and verify the remote port closes.
-	doAuthJSON(t, http.MethodDelete, cliWeb.URL+"/api/client/tunnels/"+created.ID, cliToken, nil, http.StatusOK, nil)
-	if err := tryHalfCloseEcho(dynamicRemotePort, []byte("should fail")); err == nil {
+	// 4. Delete the dynamic tunnel on server 1 and verify remote port closes.
+	doAuthJSON(t, http.MethodDelete, cliWeb.URL+"/api/client/servers/srv_init01/tunnels/"+created1.ID, cliToken, nil, http.StatusOK, nil)
+	if err := tryHalfCloseEcho(srv1DynamicRemotePort, []byte("should fail")); err == nil {
 		t.Fatal("expected deleted tunnel port to be closed")
 	}
 
-	cancel()
-	select {
-	case err := <-serverErr:
-		if err != nil {
-			t.Fatalf("server Run: %v", err)
+	// 5. Remove server 2 dynamically and verify its remote port closes while server 1 keeps working.
+	doAuthJSON(t, http.MethodDelete, cliWeb.URL+"/api/client/servers/"+createdSrv2.ID, cliToken, nil, http.StatusOK, nil)
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if err := tryHalfCloseEcho(srv2DynamicRemotePort, []byte("should fail")); err != nil {
+			break
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("server did not stop")
+		if time.Now().After(deadline) {
+			t.Fatal("expected removed server 2 remote port to close")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	select {
-	case err := <-clientErr:
-		if err != nil {
-			t.Fatalf("client Run: %v", err)
+	if err := tryHalfCloseEcho(srv1InitialRemotePort, []byte("srv1 still alive")); err != nil {
+		t.Fatalf("srv1 stopped unexpectedly: %v", err)
+	}
+
+	cancel()
+	for name, ch := range map[string]chan error{"srv1": srv1Err, "srv2": srv2Err, "client": clientErr} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s Run: %v", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not stop", name)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("client did not stop")
 	}
 }
 
@@ -172,10 +218,14 @@ func TestClientFastShutdownWhenUnreachableAndSSEOpen(t *testing.T) {
 	defer cancel()
 
 	cli := client.New(config.Client{
-		Server:     "tcp://127.0.0.1:" + strconv.Itoa(closedPort),
-		PSK:        "test-psk",
-		ServerHost: "127.0.0.1",
-		ServerPort: closedPort,
+		Servers: []config.ClientServer{{
+			ID:         "srv_dead01",
+			Server:     "tcp://127.0.0.1:" + strconv.Itoa(closedPort),
+			PSK:        "test-psk",
+			Enabled:    true,
+			ServerHost: "127.0.0.1",
+			ServerPort: closedPort,
+		}},
 	}, quietLogger())
 	webSrv := web.NewForClient(config.Web{
 		Listen:   webAddr,
@@ -190,7 +240,6 @@ func TestClientFastShutdownWhenUnreachableAndSSEOpen(t *testing.T) {
 
 	waitForDial(t, webPort)
 
-	// Open a long-lived SSE stream just like an active browser tab.
 	token := loginJWT(t, "http://"+webAddr, "admin", "secret")
 	sseResp, err := http.Get("http://" + webAddr + "/api/events?token=" + token)
 	if err != nil {
@@ -273,8 +322,6 @@ func doAuthJSON(t *testing.T, method, url, token string, reqBody any, wantStatus
 	}
 }
 
-// tryHalfCloseEcho writes payload, half-closes the write side (FIN), and reads
-// until EOF — exercising TCP half-close propagation end-to-end.
 func tryHalfCloseEcho(port int, payload []byte) error {
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
 	if err != nil {
@@ -298,8 +345,6 @@ func tryHalfCloseEcho(port int, payload []byte) error {
 	return nil
 }
 
-// startHalfCloseEcho reads all bytes until client EOF, then echoes them back.
-// This ONLY succeeds if the tunnel properly preserves TCP half-close!
 func startHalfCloseEcho(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

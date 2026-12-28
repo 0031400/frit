@@ -26,10 +26,12 @@ export interface TunnelView {
   rxBytes: number;
 }
 
-export interface ClientStatus {
-  mode: 'client';
+export interface ClientServerView {
+  id: string;
   serverAddr: string;
-  state: 'connecting' | 'connected' | 'reconnecting' | 'auth_failed' | string;
+  hasPsk: boolean;
+  enabled: boolean;
+  state: 'connecting' | 'connected' | 'reconnecting' | 'auth_failed' | 'disabled' | string;
   lastError?: string;
   sessionId?: string;
   connectedAt?: string;
@@ -37,6 +39,16 @@ export interface ClientStatus {
   txBytes: number;
   rxBytes: number;
   tunnels: TunnelView[];
+}
+
+export interface ClientStatus {
+  mode: 'client';
+  connectedServers: number;
+  totalServers: number;
+  activeConns: number;
+  txBytes: number;
+  rxBytes: number;
+  servers: ClientServerView[];
 }
 
 export interface ServerTunnelInfo {
@@ -71,6 +83,12 @@ export interface ServerStatus {
   txBytes: number;
   rxBytes: number;
   tunnelCount: number;
+}
+
+export interface ServerInput {
+  server: string;
+  psk?: string;
+  enabled?: boolean;
 }
 
 export interface TunnelInput {
@@ -135,20 +153,40 @@ export const api = {
     }),
   me: () => request<{ username: string; mode: AppMode; exp: number }>('/api/auth/me'),
   clientStatus: () => request<ClientStatus>('/api/client/status'),
-  addTunnel: (input: TunnelInput) =>
-    request<TunnelView>('/api/client/tunnels', {
+  addServer: (input: ServerInput) =>
+    request<ClientServerView>('/api/client/servers', {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  updateTunnel: (id: string, input: Partial<TunnelInput>) =>
-    request<TunnelView>(`/api/client/tunnels/${encodeURIComponent(id)}`, {
+  updateServer: (serverId: string, input: Partial<ServerInput>) =>
+    request<ClientServerView>(`/api/client/servers/${encodeURIComponent(serverId)}`, {
       method: 'PATCH',
       body: JSON.stringify(input),
     }),
-  removeTunnel: (id: string) =>
-    request<{ ok: boolean; id: string }>(`/api/client/tunnels/${encodeURIComponent(id)}`, {
+  removeServer: (serverId: string) =>
+    request<{ ok: boolean; id: string }>(`/api/client/servers/${encodeURIComponent(serverId)}`, {
       method: 'DELETE',
     }),
+  addTunnel: (serverId: string, input: TunnelInput) =>
+    request<TunnelView>(`/api/client/servers/${encodeURIComponent(serverId)}/tunnels`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateTunnel: (serverId: string, id: string, input: Partial<TunnelInput>) =>
+    request<TunnelView>(
+      `/api/client/servers/${encodeURIComponent(serverId)}/tunnels/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      }
+    ),
+  removeTunnel: (serverId: string, id: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/client/servers/${encodeURIComponent(serverId)}/tunnels/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
   serverStatus: () => request<ServerStatus>('/api/server/status'),
   kickSession: (id: string) =>
     request<{ ok: boolean; id: string }>(`/api/server/sessions/${encodeURIComponent(id)}`, {
