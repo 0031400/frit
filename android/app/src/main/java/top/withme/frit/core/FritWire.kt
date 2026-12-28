@@ -7,10 +7,9 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.OutputStream
-import java.net.Socket
 
 class FritWire(
-    private val socket: Socket,
+    private val conn: TransportConn,
     private val session: FritCrypto.Session,
 ) : Closeable {
     companion object {
@@ -19,26 +18,26 @@ class FritWire(
         const val MAX_PAYLOAD_SIZE = 64 * 1024
         private const val MAX_CIPHER_LEN = 1 + MAX_PAYLOAD_SIZE + FritCrypto.GCM_TAG_BYTES
 
-        fun handshakeClient(socket: Socket, psk: String, timeoutMs: Int = 10_000): FritWire {
-            val prevTimeout = socket.soTimeout
-            socket.soTimeout = timeoutMs
+        fun handshakeClient(conn: TransportConn, psk: String, timeoutMs: Int = 10_000): FritWire {
+            val prevTimeout = conn.readTimeoutMs
+            conn.readTimeoutMs = timeoutMs
             try {
-                val sess = FritCrypto.handshakeClient(socket.getInputStream(), socket.getOutputStream(), psk)
-                return FritWire(socket, sess)
+                val sess = FritCrypto.handshakeClient(conn.inputStream, conn.outputStream, psk)
+                return FritWire(conn, sess)
             } finally {
-                runCatching { socket.soTimeout = prevTimeout }
+                runCatching { conn.readTimeoutMs = prevTimeout }
             }
         }
     }
 
-    private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 32 * 1024))
-    private val output: OutputStream = socket.getOutputStream()
+    private val input = DataInputStream(BufferedInputStream(conn.inputStream, 32 * 1024))
+    private val output: OutputStream = conn.outputStream
     private val writeLock = Any()
 
     data class Frame(val type: Byte, val payload: ByteArray)
 
     fun setReadTimeout(timeoutMs: Int) {
-        socket.soTimeout = timeoutMs
+        conn.readTimeoutMs = timeoutMs
     }
 
     fun readTyped(): Frame {
@@ -106,6 +105,6 @@ class FritWire(
     }
 
     override fun close() {
-        runCatching { socket.close() }
+        runCatching { conn.close() }
     }
 }

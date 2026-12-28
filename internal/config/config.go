@@ -16,7 +16,14 @@ import (
 	"strings"
 
 	"frit/internal/protocol"
+	"frit/internal/transport"
 )
+
+// ServerTLS configures server-side TLS certificates for tls:// and wss://.
+type ServerTLS = transport.ServerTLS
+
+// ClientTLS configures optional client-side TLS parameters for tls:// and wss://.
+type ClientTLS = transport.ClientTLS
 
 // Web configures the embedded HTTP API & React UI server with JWT authentication.
 type Web struct {
@@ -28,10 +35,12 @@ type Web struct {
 
 // Server is the validated configuration of a server instance.
 type Server struct {
-	Path   string // source JSON file path for atomic persistence
-	Listen string
-	PSK    string
-	Web    *Web
+	Path     string // source JSON file path for atomic persistence
+	Listen   string
+	PSK      string
+	TLS      *ServerTLS
+	Web      *Web
+	Endpoint transport.Endpoint
 
 	Host string
 	Port int
@@ -42,8 +51,10 @@ type ClientServer struct {
 	ID         string // runtime-only "srv_xxxxxxxx"
 	Server     string
 	PSK        string
+	TLS        *ClientTLS
 	Enabled    bool
 	Tunnels    []protocol.TunnelSpec
+	Endpoint   transport.Endpoint
 	ServerHost string
 	ServerPort int
 }
@@ -56,9 +67,10 @@ type Client struct {
 }
 
 type rawServer struct {
-	Listen string `json:"listen"`
-	PSK    string `json:"psk"`
-	Web    *Web   `json:"web,omitempty"`
+	Listen string     `json:"listen"`
+	PSK    string     `json:"psk"`
+	TLS    *ServerTLS `json:"tls,omitempty"`
+	Web    *Web       `json:"web,omitempty"`
 }
 
 type rawTunnel struct {
@@ -72,6 +84,7 @@ type rawTunnel struct {
 type rawClientServer struct {
 	Server  string      `json:"server"`
 	PSK     string      `json:"psk"`
+	TLS     *ClientTLS  `json:"tls,omitempty"`
 	Enabled *bool       `json:"enabled,omitempty"`
 	Tunnels []rawTunnel `json:"tunnels"`
 }
@@ -83,6 +96,7 @@ type rawClient struct {
 	// Legacy single-server fields (accepted on load, never persisted on save).
 	Server  string      `json:"server,omitempty"`
 	PSK     string      `json:"psk,omitempty"`
+	TLS     *ClientTLS  `json:"tls,omitempty"`
 	Tunnels []rawTunnel `json:"tunnels,omitempty"`
 }
 
@@ -112,7 +126,12 @@ func NewJWTSecret() (string, error) {
 // ValidPort reports whether port is in the valid TCP range 1..65535.
 func ValidPort(port int) bool { return port > 0 && port <= 65535 }
 
-// ParseTCPURL parses and validates a "tcp://host:port" address.
+// ParseServerURL parses and validates a tcp://, tls://, ws://, or wss:// address.
+func ParseServerURL(raw string) (transport.Endpoint, error) {
+	return transport.ParseEndpoint(raw)
+}
+
+// ParseTCPURL parses and validates a "tcp://host:port" address (kept for compatibility).
 func ParseTCPURL(raw string) (string, int, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -132,6 +151,21 @@ func ParseTCPURL(raw string) (string, int, error) {
 	return host, port, nil
 }
 
+// NormalizeClientTLS trims fields and returns nil when no overrides are set.
+func NormalizeClientTLS(c *ClientTLS) *ClientTLS {
+	if c == nil {
+		return nil
+	}
+	sn := strings.TrimSpace(c.ServerName)
+	if sn == "" && !c.Insecure {
+		return nil
+	}
+	return &ClientTLS{
+		ServerName: sn,
+		Insecure:   c.Insecure,
+	}
+}
+
 // LoadServer reads and validates a server JSON config file.
 // If web UI is enabled and web.jwtSecret is empty, a random secret is generated
 // and atomically written back to the config file so browser sessions survive restarts.
@@ -146,9 +180,14 @@ func LoadServer(path string) (*Server, error) {
 	if raw.PSK == "" {
 		return nil, errors.New("server config: 'psk' is required")
 	}
-	host, port, err := ParseTCPURL(raw.Listen)
+	ep, err := ParseServerURL(raw.Listen)
 	if err != nil {
 		return nil, fmt.Errorf("server config: %w", err)
+	}
+	if ep.NeedsTLS() {
+		if raw.TLS == nil || strings.TrimSpace(raw.TLS.CertFile) == "" || strings.TrimSpace(raw.TLS.KeyFile) == "" {
+			return nil, errors.New("server config: 'tls.certFile' and 'tls.keyFile' are required for tls:// and wss://")
+		}
 	}
 	if err := validateWeb(raw.Web); err != nil {
 		return nil, fmt.Errorf("server config: %w", err)
@@ -163,12 +202,14 @@ func LoadServer(path string) (*Server, error) {
 		}
 	}
 	return &Server{
-		Path:   path,
-		Listen: raw.Listen,
-		PSK:    raw.PSK,
-		Web:    raw.Web,
-		Host:   host,
-		Port:   port,
+		Path:     path,
+		Listen:   ep.Raw,
+		PSK:      raw.PSK,
+		TLS:      raw.TLS,
+		Web:      raw.Web,
+		Endpoint: ep,
+		Host:     ep.Host,
+		Port:     ep.Port,
 	}, nil
 }
 
@@ -191,6 +232,7 @@ func LoadClient(path string) (*Client, error) {
 		rawServers = []rawClientServer{{
 			Server:  raw.Server,
 			PSK:     raw.PSK,
+			TLS:     raw.TLS,
 			Enabled: &en,
 			Tunnels: raw.Tunnels,
 		}}
@@ -205,7 +247,7 @@ func LoadClient(path string) (*Client, error) {
 		if rs.PSK == "" {
 			return nil, fmt.Errorf("client config: server #%d 'psk' is required", si+1)
 		}
-		host, port, err := ParseTCPURL(serverAddr)
+		ep, err := ParseServerURL(serverAddr)
 		if err != nil {
 			return nil, fmt.Errorf("client config: server #%d: %w", si+1, err)
 		}
@@ -241,12 +283,14 @@ func LoadClient(path string) (*Client, error) {
 
 		servers = append(servers, ClientServer{
 			ID:         NewServerID(),
-			Server:     serverAddr,
+			Server:     ep.Raw,
 			PSK:        rs.PSK,
+			TLS:        NormalizeClientTLS(rs.TLS),
 			Enabled:    enabled,
 			Tunnels:    tunnels,
-			ServerHost: host,
-			ServerPort: port,
+			Endpoint:   ep,
+			ServerHost: ep.Host,
+			ServerPort: ep.Port,
 		})
 	}
 
@@ -292,6 +336,7 @@ func SaveClient(cfg Client, servers []ClientServer) error {
 		rawServers = append(rawServers, rawClientServer{
 			Server:  s.Server,
 			PSK:     s.PSK,
+			TLS:     NormalizeClientTLS(s.TLS),
 			Enabled: &srvEn,
 			Tunnels: rawTunnels,
 		})

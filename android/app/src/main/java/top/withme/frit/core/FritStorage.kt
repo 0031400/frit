@@ -22,6 +22,7 @@ class FritStorage(context: Context) {
                 // 兼容旧版单服务端配置自动迁移
                 val server = root.optString("server", "").trim()
                 val psk = root.optString("psk", "")
+                val tls = parseTlsObject(root.optJSONObject("tls"))
                 val tunnels = parseTunnelsArray(root.optJSONArray("tunnels") ?: JSONArray())
                 if (server.isNotBlank()) {
                     listOf(
@@ -29,6 +30,7 @@ class FritStorage(context: Context) {
                             id = newServerId(),
                             server = server,
                             psk = psk,
+                            tls = tls,
                             enabled = true,
                             tunnels = tunnels,
                         )
@@ -49,6 +51,16 @@ class FritStorage(context: Context) {
                 JSONObject().apply {
                     put("server", srv.server)
                     put("psk", srv.psk)
+                    val normTls = srv.tls.normalized()
+                    if (!normTls.isZero()) {
+                        put(
+                            "tls",
+                            JSONObject().apply {
+                                if (normTls.serverName.isNotBlank()) put("serverName", normTls.serverName)
+                                if (normTls.insecure) put("insecure", true)
+                            }
+                        )
+                    }
                     put("enabled", srv.enabled)
                     val tunnelsArr = JSONArray()
                     for (t in srv.tunnels) {
@@ -76,6 +88,14 @@ class FritStorage(context: Context) {
         }
     }
 
+    private fun parseTlsObject(obj: JSONObject?): ClientTlsConfig {
+        if (obj == null) return ClientTlsConfig()
+        return ClientTlsConfig(
+            serverName = obj.optString("serverName", "").trim(),
+            insecure = obj.optBoolean("insecure", false),
+        )
+    }
+
     private fun parseServersArray(arr: JSONArray): List<ServerConfig> = buildList {
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -86,6 +106,7 @@ class FritStorage(context: Context) {
                     id = newServerId(),
                     server = server,
                     psk = obj.optString("psk", ""),
+                    tls = parseTlsObject(obj.optJSONObject("tls")),
                     enabled = obj.optBoolean("enabled", true),
                     tunnels = parseTunnelsArray(obj.optJSONArray("tunnels") ?: JSONArray()),
                 )

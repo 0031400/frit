@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import top.withme.frit.core.ClientState
+import top.withme.frit.core.ClientTlsConfig
 import top.withme.frit.core.FritClientEngine
 import top.withme.frit.core.ServerSnapshot
 import top.withme.frit.core.TunnelRule
@@ -334,14 +335,15 @@ fun FritScreen(
                 showAddServerDialog = false
                 editingServer = null
             },
-            onSave = { serverAddr, psk ->
+            onSave = { serverAddr, psk, tls ->
                 val res = if (current == null) {
-                    FritClientEngine.addServer(serverAddr, psk, enabled = true)
+                    FritClientEngine.addServer(serverAddr, psk, tls = tls, enabled = true)
                 } else {
                     FritClientEngine.updateServer(
                         serverId = current.id,
                         serverAddr = serverAddr,
                         psk = psk,
+                        tls = tls,
                     )
                 }
                 if (res.isSuccess) {
@@ -764,11 +766,16 @@ private fun ErrorBanner(message: String, darkTheme: Boolean) {
 private fun ServerEditDialog(
     initial: ServerSnapshot?,
     onDismiss: () -> Unit,
-    onSave: (String, String) -> Result<Unit>,
+    onSave: (String, String, ClientTlsConfig) -> Result<Unit>,
 ) {
     var server by remember { mutableStateOf(initial?.serverAddr ?: "tcp://") }
     var psk by remember { mutableStateOf("") }
+    var tlsServerName by remember { mutableStateOf(initial?.tls?.serverName ?: "") }
+    var tlsInsecure by remember { mutableStateOf(initial?.tls?.insecure ?: false) }
     var err by remember { mutableStateOf("") }
+
+    val lower = server.trim().lowercase()
+    val usesTls = lower.startsWith("tls://") || lower.startsWith("wss://")
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -790,7 +797,7 @@ private fun ServerEditDialog(
                     value = server,
                     onValueChange = { server = it },
                     label = { Text("服务端地址") },
-                    placeholder = { Text("tcp://your-server:40000") },
+                    placeholder = { Text("tcp:// / tls:// / ws:// / wss://") },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -807,12 +814,47 @@ private fun ServerEditDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (usesTls) {
+                    OutlinedTextField(
+                        value = tlsServerName,
+                        onValueChange = { tlsServerName = it },
+                        label = { Text("TLS ServerName / SNI（可选）") },
+                        placeholder = { Text("留空默认使用地址主机名") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "跳过证书校验（自签名）",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Switch(
+                            checked = tlsInsecure,
+                            onCheckedChange = { tlsInsecure = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = FritEmerald,
+                            ),
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val res = onSave(server, psk)
+                    val tlsCfg = if (usesTls) {
+                        ClientTlsConfig(serverName = tlsServerName.trim(), insecure = tlsInsecure)
+                    } else {
+                        ClientTlsConfig()
+                    }
+                    val res = onSave(server, psk, tlsCfg)
                     res.onFailure { err = it.message ?: "配置无效" }
                 },
                 shape = CircleShape,

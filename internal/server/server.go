@@ -20,6 +20,7 @@ import (
 	"frit/internal/config"
 	"frit/internal/protocol"
 	"frit/internal/relay"
+	"frit/internal/transport"
 	"frit/internal/wire"
 )
 
@@ -123,16 +124,32 @@ func New(cfg config.Server, logger *slog.Logger) *Server {
 
 // Run serves until ctx is cancelled or the listener fails.
 func (s *Server) Run(ctx context.Context) error {
-	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
-	ln, err := listenConfig().Listen(ctx, "tcp", addr)
+	ep := s.cfg.Endpoint
+	if ep.Scheme == "" {
+		if s.cfg.Listen != "" {
+			parsed, err := transport.ParseEndpoint(s.cfg.Listen)
+			if err != nil {
+				return &BindError{Addr: s.cfg.Listen, Err: err}
+			}
+			ep = parsed
+		} else {
+			ep = transport.Endpoint{
+				Scheme: "tcp",
+				Host:   s.cfg.Host,
+				Port:   s.cfg.Port,
+				Raw:    "tcp://" + net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port)),
+			}
+		}
+	}
+	ln, err := transport.Listen(ctx, listenConfig(), ep, s.cfg.TLS)
 	if err != nil {
-		s.log.Error("cannot bind listen address", "addr", s.cfg.Listen, "err", err)
-		return &BindError{Addr: s.cfg.Listen, Err: err}
+		s.log.Error("cannot bind listen address", "addr", ep.Raw, "err", err)
+		return &BindError{Addr: ep.Raw, Err: err}
 	}
 	s.lnMu.Lock()
 	s.ln = ln
 	s.lnMu.Unlock()
-	s.log.Info("listening", "addr", "tcp://"+addr)
+	s.log.Info("listening", "addr", ep.Raw)
 
 	watchDone := make(chan struct{})
 	defer close(watchDone)

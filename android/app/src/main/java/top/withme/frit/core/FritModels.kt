@@ -1,5 +1,6 @@
 package top.withme.frit.core
 
+import java.net.URI
 import java.security.SecureRandom
 
 enum class ClientState(val label: String) {
@@ -17,6 +18,35 @@ enum class TunnelStatus(val label: String) {
     DISABLED("已停用"),
     PENDING("同步中"),
     DISCONNECTED("等待连接"),
+}
+
+data class ClientTlsConfig(
+    val serverName: String = "",
+    val insecure: Boolean = false,
+) {
+    fun normalized(): ClientTlsConfig = ClientTlsConfig(
+        serverName = serverName.trim(),
+        insecure = insecure,
+    )
+
+    fun isZero(): Boolean = serverName.isBlank() && !insecure
+}
+
+data class ServerEndpoint(
+    val scheme: String, // tcp | tls | ws | wss
+    val host: String,
+    val port: Int,
+    val path: String = "",
+    val query: String = "",
+    val raw: String,
+) {
+    val needsTls: Boolean get() = scheme == "tls" || scheme == "wss"
+    val isWs: Boolean get() = scheme == "ws" || scheme == "wss"
+
+    fun requestUri(): String {
+        val p = path.ifBlank { "/" }
+        return if (query.isNotBlank()) "$p?$query" else p
+    }
 }
 
 data class TunnelRule(
@@ -41,6 +71,7 @@ data class ServerConfig(
     val id: String = newServerId(), // 纯内存运行期生成，不持久化
     val server: String = "tcp://127.0.0.1:40000",
     val psk: String = "",
+    val tls: ClientTlsConfig = ClientTlsConfig(),
     val enabled: Boolean = true,
     val tunnels: List<TunnelRule> = emptyList(),
 )
@@ -49,6 +80,7 @@ data class ServerSnapshot(
     val id: String,
     val serverAddr: String,
     val hasPsk: Boolean,
+    val tls: ClientTlsConfig = ClientTlsConfig(),
     val enabled: Boolean,
     val state: ClientState = ClientState.STOPPED,
     val sessionId: String = "",
@@ -90,15 +122,51 @@ fun newTunnelId(): String {
 
 fun isValidPort(port: Int): Boolean = port in 1..65535
 
-fun parseTcpServer(raw: String): Pair<String, Int> {
+fun parseServerEndpoint(raw: String): ServerEndpoint {
     val trimmed = raw.trim()
-    require(trimmed.startsWith("tcp://")) { "服务端地址必须以 tcp:// 开头" }
-    val rest = trimmed.removePrefix("tcp://")
-    val colonIdx = rest.lastIndexOf(':')
-    require(colonIdx > 0 && colonIdx < rest.lastIndex) { "服务端地址格式应为 tcp://host:port" }
-    val host = rest.substring(0, colonIdx).removePrefix("[").removeSuffix("]")
-    val port = rest.substring(colonIdx + 1).toIntOrNull()
-        ?: throw IllegalArgumentException("端口格式无效")
-    require(host.isNotBlank() && isValidPort(port)) { "主机或端口无效" }
-    return host to port
+    val uri = runCatching { URI(trimmed) }.getOrElse {
+        throw IllegalArgumentException("服务端地址格式无效")
+    }
+    val scheme = (uri.scheme ?: "").lowercase()
+    require(scheme in setOf("tcp", "tls", "ws", "wss")) {
+        "服务端地址必须以 tcp://、tls://、ws:// 或 wss:// 开头"
+    }
+    val host = (uri.host ?: "").removePrefix("[").removeSuffix("]")
+    require(host.isNotBlank()) { "服务端地址缺少主机名" }
+
+    val port = if (uri.port > 0) {
+        require(isValidPort(uri.port)) { "端口必须在 1-65535 之间" }
+        uri.port
+    } else {
+        when (scheme) {
+            "ws" -> 80
+            "tls", "wss" -> 443
+            else -> throw IllegalArgumentException("tcp:// 地址必须指定端口")
+        }
+    }
+
+    val reqPath = if (scheme == "ws" || scheme == "wss") {
+        val p = uri.rawPath ?: ""
+        when {
+            p.isBlank() -> "/"
+            p.startsWith("/") -> p
+            else -> "/$p"
+        }
+    } else {
+        ""
+    }
+
+    return ServerEndpoint(
+        scheme = scheme,
+        host = host,
+        port = port,
+        path = reqPath,
+        query = uri.rawQuery ?: "",
+        raw = trimmed,
+    )
+}
+
+fun parseTcpServer(raw: String): Pair<String, Int> {
+    val ep = parseServerEndpoint(raw)
+    return ep.host to ep.port
 }

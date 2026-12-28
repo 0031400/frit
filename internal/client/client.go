@@ -18,6 +18,7 @@ import (
 	"frit/internal/protocol"
 	"frit/internal/relay"
 	"frit/internal/secure"
+	"frit/internal/transport"
 	"frit/internal/wire"
 )
 
@@ -51,18 +52,19 @@ type TunnelView struct {
 
 // ServerView is the live view of one remote server connection and its tunnels.
 type ServerView struct {
-	ID          string       `json:"id"`
-	ServerAddr  string       `json:"serverAddr"`
-	HasPSK      bool         `json:"hasPsk"`
-	Enabled     bool         `json:"enabled"`
-	State       string       `json:"state"` // connecting | connected | reconnecting | auth_failed | disabled
-	LastError   string       `json:"lastError,omitempty"`
-	SessionID   string       `json:"sessionId,omitempty"`
-	ConnectedAt *time.Time   `json:"connectedAt,omitempty"`
-	ActiveConns int64        `json:"activeConns"`
-	TxBytes     int64        `json:"txBytes"`
-	RxBytes     int64        `json:"rxBytes"`
-	Tunnels     []TunnelView `json:"tunnels"`
+	ID          string            `json:"id"`
+	ServerAddr  string            `json:"serverAddr"`
+	HasPSK      bool              `json:"hasPsk"`
+	TLS         *config.ClientTLS `json:"tls,omitempty"`
+	Enabled     bool              `json:"enabled"`
+	State       string            `json:"state"` // connecting | connected | reconnecting | auth_failed | disabled
+	LastError   string            `json:"lastError,omitempty"`
+	SessionID   string            `json:"sessionId,omitempty"`
+	ConnectedAt *time.Time        `json:"connectedAt,omitempty"`
+	ActiveConns int64             `json:"activeConns"`
+	TxBytes     int64             `json:"txBytes"`
+	RxBytes     int64             `json:"rxBytes"`
+	Tunnels     []TunnelView      `json:"tunnels"`
 }
 
 // StatusSnapshot is the full multi-server client status returned by the Web API and SSE.
@@ -78,9 +80,10 @@ type StatusSnapshot struct {
 
 // ServerInput represents a create/update server request from the Web API.
 type ServerInput struct {
-	Server  string `json:"server"`
-	PSK     string `json:"psk"`
-	Enabled *bool  `json:"enabled,omitempty"`
+	Server  string            `json:"server"`
+	PSK     string            `json:"psk"`
+	TLS     *config.ClientTLS `json:"tls,omitempty"`
+	Enabled *bool             `json:"enabled,omitempty"`
 }
 
 // TunnelInput represents a create/update tunnel request from the Web API.
@@ -279,7 +282,7 @@ func (c *Client) AddServer(in ServerInput) (ServerView, error) {
 	if addr == "" {
 		return ServerView{}, errors.New("server address is required")
 	}
-	host, port, err := config.ParseTCPURL(addr)
+	ep, err := config.ParseServerURL(addr)
 	if err != nil {
 		return ServerView{}, err
 	}
@@ -293,11 +296,13 @@ func (c *Client) AddServer(in ServerInput) (ServerView, error) {
 
 	sc := config.ClientServer{
 		ID:         config.NewServerID(),
-		Server:     addr,
+		Server:     ep.Raw,
 		PSK:        in.PSK,
+		TLS:        config.NormalizeClientTLS(in.TLS),
 		Enabled:    enabled,
-		ServerHost: host,
-		ServerPort: port,
+		Endpoint:   ep,
+		ServerHost: ep.Host,
+		ServerPort: ep.Port,
 	}
 	w := newServerWorker(sc, c.log, c.notify)
 
@@ -327,7 +332,7 @@ func (c *Client) UpdateServer(serverID string, in ServerInput) (ServerView, erro
 	if newAddr == "" {
 		newAddr = oldCfg.Server
 	}
-	host, port, err := config.ParseTCPURL(newAddr)
+	ep, err := config.ParseServerURL(newAddr)
 	if err != nil {
 		return ServerView{}, err
 	}
@@ -335,19 +340,26 @@ func (c *Client) UpdateServer(serverID string, in ServerInput) (ServerView, erro
 	if newPSK == "" {
 		newPSK = oldCfg.PSK
 	}
+	newTLS := oldCfg.TLS
+	if in.TLS != nil {
+		newTLS = config.NormalizeClientTLS(in.TLS)
+	}
+	if !ep.NeedsTLS() {
+		newTLS = nil
+	}
 	newEnabled := oldCfg.Enabled
 	if in.Enabled != nil {
 		newEnabled = *in.Enabled
 	}
 
-	connChanged := newAddr != oldCfg.Server || newPSK != oldCfg.PSK
+	connChanged := ep.Raw != oldCfg.Server || newPSK != oldCfg.PSK || !newTLS.Equal(oldCfg.TLS)
 	enabledChanged := newEnabled != oldCfg.Enabled
 
 	if connChanged || !newEnabled {
 		w.stop()
 	}
 
-	w.updateEndpoint(newAddr, host, port, newPSK, newEnabled)
+	w.updateEndpoint(ep, newPSK, newTLS, newEnabled)
 	c.persist()
 
 	c.mu.Lock()
@@ -491,9 +503,9 @@ type serverWorker struct {
 
 	mu          sync.Mutex
 	serverAddr  string
-	serverHost  string
-	serverPort  int
+	endpoint    transport.Endpoint
 	psk         string
+	tlsCfg      *config.ClientTLS
 	enabled     bool
 	order       []string
 	tunnels     map[string]*tunnelEntry
@@ -519,14 +531,27 @@ func newServerWorker(sc config.ClientServer, baseLog *slog.Logger, notify func()
 	if !sc.Enabled {
 		initState = "disabled"
 	}
+	ep := sc.Endpoint
+	if ep.Scheme == "" {
+		if parsed, err := config.ParseServerURL(sc.Server); err == nil {
+			ep = parsed
+		} else {
+			ep = transport.Endpoint{
+				Scheme: "tcp",
+				Host:   sc.ServerHost,
+				Port:   sc.ServerPort,
+				Raw:    sc.Server,
+			}
+		}
+	}
 	w := &serverWorker{
 		id:         sc.ID,
 		log:        baseLog.With("server", sc.Server),
 		notify:     notify,
 		serverAddr: sc.Server,
-		serverHost: sc.ServerHost,
-		serverPort: sc.ServerPort,
+		endpoint:   ep,
 		psk:        sc.PSK,
+		tlsCfg:     config.NormalizeClientTLS(sc.TLS),
 		enabled:    sc.Enabled,
 		order:      make([]string, 0, len(sc.Tunnels)),
 		tunnels:    make(map[string]*tunnelEntry, len(sc.Tunnels)),
@@ -566,22 +591,24 @@ func (w *serverWorker) configCopy() config.ClientServer {
 		ID:         w.id,
 		Server:     w.serverAddr,
 		PSK:        w.psk,
+		TLS:        config.NormalizeClientTLS(w.tlsCfg),
 		Enabled:    w.enabled,
 		Tunnels:    tunnels,
-		ServerHost: w.serverHost,
-		ServerPort: w.serverPort,
+		Endpoint:   w.endpoint,
+		ServerHost: w.endpoint.Host,
+		ServerPort: w.endpoint.Port,
 	}
 }
 
-func (w *serverWorker) updateEndpoint(addr, host string, port int, psk string, enabled bool) {
+func (w *serverWorker) updateEndpoint(ep transport.Endpoint, psk string, tlsCfg *config.ClientTLS, enabled bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.serverAddr = addr
-	w.serverHost = host
-	w.serverPort = port
+	w.serverAddr = ep.Raw
+	w.endpoint = ep
 	w.psk = psk
+	w.tlsCfg = config.NormalizeClientTLS(tlsCfg)
 	w.enabled = enabled
-	w.log = w.log.With("server", addr)
+	w.log = w.log.With("server", ep.Raw)
 	if !enabled {
 		w.state = "disabled"
 		w.lastError = ""
@@ -735,6 +762,7 @@ func (w *serverWorker) snapshot() ServerView {
 		ID:          w.id,
 		ServerAddr:  w.serverAddr,
 		HasPSK:      w.psk != "",
+		TLS:         config.NormalizeClientTLS(w.tlsCfg),
 		Enabled:     w.enabled,
 		State:       w.state,
 		LastError:   w.lastError,
@@ -1009,10 +1037,10 @@ func (w *serverWorker) closeConn(conn net.Conn) {
 
 func (w *serverWorker) session(ctx context.Context) (bool, error) {
 	w.mu.Lock()
-	addr, host, port, psk := w.serverAddr, w.serverHost, w.serverPort, w.psk
+	addr, ep, psk, tlsCfg := w.serverAddr, w.endpoint, w.psk, config.NormalizeClientTLS(w.tlsCfg)
 	w.mu.Unlock()
 
-	raw, err := w.dial(ctx, host, port, serverConnectTimeout)
+	raw, err := w.dialServer(ctx, ep, tlsCfg, serverConnectTimeout)
 	if err != nil {
 		return false, fmt.Errorf("connect server %s: %w", addr, err)
 	}
@@ -1128,7 +1156,7 @@ func (w *serverWorker) handleConnectReq(ctx context.Context, sessionID string, r
 	if entry != nil {
 		spec = entry.spec
 	}
-	host, port, psk := w.serverHost, w.serverPort, w.psk
+	ep, psk, tlsCfg := w.endpoint, w.psk, config.NormalizeClientTLS(w.tlsCfg)
 	w.mu.Unlock()
 
 	if entry == nil || !spec.Enabled {
@@ -1136,7 +1164,7 @@ func (w *serverWorker) handleConnectReq(ctx context.Context, sessionID string, r
 		return
 	}
 
-	dataRaw, err := w.dial(ctx, host, port, dataConnectTimeout)
+	dataRaw, err := w.dialServer(ctx, ep, tlsCfg, dataConnectTimeout)
 	if err != nil {
 		w.log.Error("connect data channel failed", "tunnel", req.TunnelID, "task", req.TaskID, "err", err)
 		return
@@ -1195,6 +1223,19 @@ func (w *serverWorker) handleConnectReq(ctx context.Context, sessionID string, r
 	entry.activeConns.Add(-1)
 	w.totalActive.Add(-1)
 	w.notify()
+}
+
+func (w *serverWorker) dialServer(ctx context.Context, ep transport.Endpoint, tlsCfg *config.ClientTLS, timeout time.Duration) (net.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := transport.Dial(dialCtx, ep, tlsCfg)
+	if err != nil {
+		return nil, err
+	}
+	if !w.track(conn) {
+		return nil, errors.New("client shutting down")
+	}
+	return conn, nil
 }
 
 func (w *serverWorker) dial(ctx context.Context, host string, port int, timeout time.Duration) (net.Conn, error) {

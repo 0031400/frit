@@ -26,10 +26,16 @@ export interface TunnelView {
   rxBytes: number;
 }
 
+export interface ClientTLS {
+  serverName?: string;
+  insecure?: boolean;
+}
+
 export interface ClientServerView {
   id: string;
   serverAddr: string;
   hasPsk: boolean;
+  tls?: ClientTLS;
   enabled: boolean;
   state: 'connecting' | 'connected' | 'reconnecting' | 'auth_failed' | 'disabled' | string;
   lastError?: string;
@@ -88,6 +94,7 @@ export interface ServerStatus {
 export interface ServerInput {
   server: string;
   psk?: string;
+  tls?: ClientTLS;
   enabled?: boolean;
 }
 

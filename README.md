@@ -4,6 +4,7 @@
 
 ## 特性
 
+- **多协议传输**：服务端与客户端均原生支持 `tcp://`、`tls://`、`ws://`、`wss://`（纯标准库实现，无第三方依赖），可直连也可放在 Nginx / Caddy / Cloudflare 等反向代理之后。
 - **单端口复用**：服务端仅需开放一个主监听端口，同时承载所有客户端的控制连接与数据连接。
 - **动态转发管理**：客户端运行期可通过 Web 控制台或 REST API 实时新增、编辑、启停、删除转发规则，自动同步至服务端并原子写回本地配置文件。
 - **双端 Web 控制台 + JWT 鉴权**：服务端与客户端均内置 Web UI，采用账号密码登录 + HS256 JWT 鉴权与 SSE 实时状态推送。
@@ -108,6 +109,8 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/frit ./cmd/frit
 
 ### 服务端（`server.json`）
 
+`listen` 支持 `tcp://`、`tls://`、`ws://`、`wss://`（`ws`/`wss` 支持带路径，默认 `/`）。仅当使用 `tls://` 或 `wss://` 时需要配置 `tls.certFile` 与 `tls.keyFile`；若前面挂 Nginx / Caddy 终结 HTTPS，服务端直接监听 `ws://127.0.0.1:40000/frit` 即可：
+
 ```json
 {
   "listen": "tcp://0.0.0.0:40000",
@@ -120,9 +123,22 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o bin/frit ./cmd/frit
 }
 ```
 
+启用原生 `tls://` 或 `wss://` 示例：
+
+```json
+{
+  "listen": "wss://0.0.0.0:443/frit",
+  "psk": "change-this-shared-secret",
+  "tls": {
+    "certFile": "/path/to/fullchain.pem",
+    "keyFile": "/path/to/privkey.pem"
+  }
+}
+```
+
 ### 客户端（`client.json`）
 
-支持在 `servers` 数组中同时配置多个服务端（兼容旧版顶层单 `server` 配置自动迁移）：
+支持在 `servers` 数组中同时配置多个服务端（兼容旧版顶层单 `server` 配置自动迁移），每个服务端可独立选择 `tcp://`、`tls://`、`ws://`、`wss://`（可选填 `tls.serverName` 与 `tls.insecure`）：
 
 ```json
 {

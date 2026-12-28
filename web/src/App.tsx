@@ -623,14 +623,25 @@ function ServerModal({
 }) {
   const [serverAddr, setServerAddr] = useState(initial?.serverAddr || 'tcp://');
   const [psk, setPsk] = useState('');
+  const [tlsServerName, setTlsServerName] = useState(initial?.tls?.serverName || '');
+  const [tlsInsecure, setTlsInsecure] = useState(Boolean(initial?.tls?.insecure));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  const trimmedAddr = serverAddr.trim().toLowerCase();
+  const usesTLS = trimmedAddr.startsWith('tls://') || trimmedAddr.startsWith('wss://');
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const addr = serverAddr.trim();
-    if (!addr.startsWith('tcp://')) {
-      setError('服务端地址必须以 tcp:// 开头');
+    const lower = addr.toLowerCase();
+    if (
+      !lower.startsWith('tcp://') &&
+      !lower.startsWith('tls://') &&
+      !lower.startsWith('ws://') &&
+      !lower.startsWith('wss://')
+    ) {
+      setError('服务端地址必须以 tcp://、tls://、ws:// 或 wss:// 开头');
       return;
     }
     if (!initial && !psk) {
@@ -643,6 +654,9 @@ function ServerModal({
       const payload: ServerInput = {
         server: addr,
         enabled: initial ? initial.enabled : true,
+        tls: usesTLS
+          ? { serverName: tlsServerName.trim(), insecure: tlsInsecure }
+          : { serverName: '', insecure: false },
       };
       if (psk) {
         payload.psk = psk;
@@ -671,10 +685,10 @@ function ServerModal({
         {error && <div className="alert-err">{error}</div>}
 
         <div className="field">
-          <label>服务端地址</label>
+          <label>服务端地址（支持 tcp://、tls://、ws://、wss://）</label>
           <input
             className="input mono"
-            placeholder="tcp://your-server:40000"
+            placeholder="tcp://host:40000 或 wss://domain/frit"
             value={serverAddr}
             onChange={(e) => setServerAddr(e.target.value)}
             required
@@ -692,6 +706,32 @@ function ServerModal({
             required={!initial}
           />
         </div>
+
+        {usesTLS && (
+          <>
+            <div className="field">
+              <label>TLS ServerName / SNI（可选）</label>
+              <input
+                className="input mono"
+                placeholder="留空默认使用地址中的主机名"
+                value={tlsServerName}
+                onChange={(e) => setTlsServerName(e.target.value)}
+              />
+            </div>
+
+            <div className="field" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                id="tls-insecure-checkbox"
+                type="checkbox"
+                checked={tlsInsecure}
+                onChange={(e) => setTlsInsecure(e.target.checked)}
+              />
+              <label htmlFor="tls-insecure-checkbox" style={{ margin: 0, cursor: 'pointer' }}>
+                跳过 TLS 证书校验（自签名证书）
+              </label>
+            </div>
+          </>
+        )}
 
         <div className="modal-foot">
           <button type="button" className="btn btn-ghost" onClick={onClose}>

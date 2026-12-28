@@ -84,6 +84,7 @@ object FritClientEngine {
         val id: String,
         var serverAddr: String,
         var psk: String,
+        var tls: ClientTlsConfig,
         var enabled: Boolean,
     ) {
         val tunnelOrder = mutableListOf<String>()
@@ -118,6 +119,7 @@ object FritClientEngine {
                     id = srv.id,
                     serverAddr = srv.server,
                     psk = srv.psk,
+                    tls = srv.tls.normalized(),
                     enabled = srv.enabled,
                 )
                 for (rule in srv.tunnels) {
@@ -146,7 +148,7 @@ object FritClientEngine {
                 return Result.failure(IllegalArgumentException("请至少启用一个服务端"))
             }
             for (w in enabledWorkers) {
-                runCatching { parseTcpServer(w.serverAddr) }.onFailure {
+                runCatching { parseServerEndpoint(w.serverAddr) }.onFailure {
                     return Result.failure(IllegalArgumentException("${w.serverAddr}: ${it.message}"))
                 }
                 if (w.psk.isBlank()) {
@@ -190,19 +192,26 @@ object FritClientEngine {
         for (s in socketsToClose) runCatching { s.close() }
     }
 
-    fun addServer(serverAddr: String, psk: String, enabled: Boolean = true): Result<Unit> {
+    fun addServer(
+        serverAddr: String,
+        psk: String,
+        tls: ClientTlsConfig = ClientTlsConfig(),
+        enabled: Boolean = true,
+    ): Result<Unit> {
         val cleanServer = serverAddr.trim()
         val cleanPsk = psk.trim()
-        runCatching { parseTcpServer(cleanServer) }.onFailure { return Result.failure(it) }
+        val ep = runCatching { parseServerEndpoint(cleanServer) }.getOrElse { return Result.failure(it) }
         if (cleanPsk.isEmpty()) {
             return Result.failure(IllegalArgumentException("PSK 不能为空"))
         }
+        val cleanTls = if (ep.needsTls) tls.normalized() else ClientTlsConfig()
 
         synchronized(lock) {
             val w = ServerWorker(
                 id = newServerId(),
-                serverAddr = cleanServer,
+                serverAddr = ep.raw,
                 psk = cleanPsk,
+                tls = cleanTls,
                 enabled = enabled,
             )
             serverOrder.add(w.id)
@@ -220,6 +229,7 @@ object FritClientEngine {
         serverId: String,
         serverAddr: String? = null,
         psk: String? = null,
+        tls: ClientTlsConfig? = null,
         enabled: Boolean? = null,
     ): Result<Unit> {
         var jobToCancel: Job? = null
@@ -231,15 +241,21 @@ object FritClientEngine {
             val nextPsk = if (psk == null || psk.trim().isEmpty()) w.psk else psk.trim()
             val nextEnabled = enabled ?: w.enabled
 
-            runCatching { parseTcpServer(nextServer) }.onFailure { return Result.failure(it) }
+            val ep = runCatching { parseServerEndpoint(nextServer) }.getOrElse { return Result.failure(it) }
             if (nextPsk.isEmpty()) {
                 return Result.failure(IllegalArgumentException("PSK 不能为空"))
             }
+            val nextTls = if (!ep.needsTls) {
+                ClientTlsConfig()
+            } else {
+                (tls ?: w.tls).normalized()
+            }
 
             val wasEnabled = w.enabled
-            val connChanged = w.serverAddr != nextServer || w.psk != nextPsk
-            w.serverAddr = nextServer
+            val connChanged = w.serverAddr != ep.raw || w.psk != nextPsk || w.tls != nextTls
+            w.serverAddr = ep.raw
             w.psk = nextPsk
+            w.tls = nextTls
             w.enabled = nextEnabled
             persistLocked()
 
@@ -485,10 +501,10 @@ object FritClientEngine {
     private suspend fun runWorkerLoop(w: ServerWorker, job: Job) {
         var backoff = MIN_BACKOFF_MS
         while (scope.isActive && isWorkerJobCurrent(w, job)) {
-            val (curServer, curPsk) = synchronized(lock) { w.serverAddr to w.psk }
+            val (curServer, curPsk, curTls) = synchronized(lock) { Triple(w.serverAddr, w.psk, w.tls) }
             var connectedOnce = false
             try {
-                connectedOnce = runWorkerSession(w, job, curServer, curPsk)
+                connectedOnce = runWorkerSession(w, job, curServer, curPsk, curTls)
             } catch (e: Exception) {
                 if (!isWorkerJobCurrent(w, job)) break
                 synchronized(lock) {
@@ -515,11 +531,23 @@ object FritClientEngine {
         }
     }
 
-    private fun runWorkerSession(w: ServerWorker, job: Job, curServer: String, curPsk: String): Boolean {
-        val (host, port) = parseTcpServer(curServer)
-        val socket = dialSocket(w, host, port, CONNECT_TIMEOUT_MS)
+    private fun runWorkerSession(
+        w: ServerWorker,
+        job: Job,
+        curServer: String,
+        curPsk: String,
+        curTls: ClientTlsConfig,
+    ): Boolean {
+        val ep = parseServerEndpoint(curServer)
+        val conn = FritTransport.dial(
+            endpoint = ep,
+            tls = curTls,
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            trackSocket = { w.trackedSockets.add(it) },
+            untrackClose = { closeSocket(w, it) },
+        )
         try {
-            val wire = FritWire.handshakeClient(socket, curPsk, CONNECT_TIMEOUT_MS)
+            val wire = FritWire.handshakeClient(conn, curPsk, CONNECT_TIMEOUT_MS)
 
             val enabledRules = synchronized(lock) {
                 w.tunnelOrder.mapNotNull { w.entries[it]?.rule }.filter { it.enabled }
@@ -578,7 +606,7 @@ object FritClientEngine {
                         val tunnelId = msg.optString("tunnelId")
                         val taskId = msg.optInt("taskId")
                         scope.launch {
-                            handleConnectReq(w, host, port, curPsk, sid, tunnelId, taskId)
+                            handleConnectReq(w, ep, curTls, curPsk, sid, tunnelId, taskId)
                         }
                     }
                     "addTunnelRes", "removeTunnelRes" -> {
@@ -593,14 +621,14 @@ object FritClientEngine {
                     w.activeControl = null
                 }
             }
-            closeSocket(w, socket)
+            runCatching { conn.close() }
         }
     }
 
     private fun handleConnectReq(
         w: ServerWorker,
-        serverHost: String,
-        serverPort: Int,
+        ep: ServerEndpoint,
+        curTls: ClientTlsConfig,
         curPsk: String,
         sid: String,
         tunnelId: String,
@@ -610,9 +638,17 @@ object FritClientEngine {
         val rule = synchronized(lock) { entry.rule }
         if (!rule.enabled) return
 
-        val dataSock = runCatching { dialSocket(w, serverHost, serverPort, 5_000) }.getOrNull() ?: return
+        val dataConn = runCatching {
+            FritTransport.dial(
+                endpoint = ep,
+                tls = curTls,
+                connectTimeoutMs = 5_000,
+                trackSocket = { w.trackedSockets.add(it) },
+                untrackClose = { closeSocket(w, it) },
+            )
+        }.getOrNull() ?: return
         try {
-            val dataWire = FritWire.handshakeClient(dataSock, curPsk, CONNECT_TIMEOUT_MS)
+            val dataWire = FritWire.handshakeClient(dataConn, curPsk, CONNECT_TIMEOUT_MS)
             val localSock = try {
                 dialSocket(w, rule.localIP, rule.localPort, LOCAL_CONNECT_TIMEOUT_MS)
             } catch (e: IOException) {
@@ -663,7 +699,7 @@ object FritClientEngine {
         } catch (_: Exception) {
             // 忽略单条数据连接异常
         } finally {
-            closeSocket(w, dataSock)
+            runCatching { dataConn.close() }
         }
     }
 
@@ -704,6 +740,7 @@ object FritClientEngine {
                 id = w.id,
                 server = w.serverAddr,
                 psk = w.psk,
+                tls = w.tls,
                 enabled = w.enabled,
                 tunnels = w.tunnelOrder.mapNotNull { w.entries[it]?.rule },
             )
@@ -748,6 +785,7 @@ object FritClientEngine {
                 id = w.id,
                 serverAddr = w.serverAddr,
                 hasPsk = w.psk.isNotBlank(),
+                tls = w.tls,
                 enabled = w.enabled,
                 state = w.state,
                 sessionId = w.sessionId,
